@@ -20,7 +20,7 @@ import (
 
 // Only a host directory is told to go-filesystems/nfs as safe for read-only
 // path calls beside each other (nfs.WithConcurrentPathOps). An image driver
-// sits behind lockFS and must never get it: the interface promises only ReadAt
+// sits behind lockedfs and must never get it: the interface promises only ReadAt
 // and non-overlapping WriteAt as concurrent (interface@v0.5.0 interface.go:353,
 // 426-432), where osfs says "safe for concurrent use" (osfs@v0.3.0 osfs.go:89).
 func TestOnlyAHostDirectoryExportsWithConcurrentPathOps(t *testing.T) {

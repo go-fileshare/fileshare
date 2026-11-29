@@ -19,6 +19,7 @@ import (
 	"github.com/cloudsoda/go-smb2"
 	"github.com/go-filesystems/hfsplus"
 	filesystem "github.com/go-filesystems/interface"
+	"github.com/go-filesystems/lockedfs"
 )
 
 // hfsImage is an 8 MiB HFS+ image holding /a.txt.
@@ -188,7 +189,7 @@ func TestHFSPlusEmptyJournalStaysWritable(t *testing.T) {
 	}
 }
 
-// A share's driver, as the protocols reach it (behind lockFS), and whether it
+// A share's driver, as the protocols reach it (behind lockedfs), and whether it
 // still has the range reads and the times a read-only HFS+ volume has.
 func driverOf(t *testing.T, r *running, name string) filesystem.Filesystem {
 	t.Helper()
@@ -242,7 +243,7 @@ func TestHFSPlusReadOnlyShareStaysReadOnly(t *testing.T) {
 }
 
 // The journaled fallback serves what a read-only open always served: range
-// reads and times survive lockFS.
+// reads and times survive lockedfs.Lock.
 func TestHFSPlusJournaledFallbackKeepsItsAbilities(t *testing.T) {
 	needUsers(t)
 	path := hfsImage(t)
@@ -474,5 +475,5 @@ func TestOpenHFSPlusChoosesByRegistration(t *testing.T) {
 	if !strings.Contains(jo.fallback, hfsplus.ErrJournaled.Error()) {
 		t.Errorf("fallback %q does not name ErrJournaled", jo.fallback)
 	}
-	wantAbilities(t, lockFS(jv))
+	wantAbilities(t, lockedfs.Lock(jv))
 }

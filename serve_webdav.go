@@ -29,7 +29,7 @@ import (
 // That "something" is where the authentication happens, once, so the two
 // handlers underneath are never asked the same question twice.
 //
-// Both handlers reach the same driver, which is exactly why lockFS exists:
+// Both handlers reach the same driver, which is exactly why lockedfs exists:
 // their own internal locks are different objects and would not have stopped a
 // PROPFIND and a PUT from interleaving inside one image.
 func serveWebDAV(s *server, p *protocol, ln net.Listener) error {

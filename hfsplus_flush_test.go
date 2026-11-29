@@ -16,6 +16,7 @@ import (
 	"testing"
 
 	"github.com/go-filesystems/hfsplus"
+	"github.com/go-filesystems/lockedfs"
 )
 
 // rawCopy copies the image file as it is on the medium right now, without the
@@ -131,11 +132,11 @@ type syncingFS struct {
 
 func (s *syncingFS) Sync() error { s.hits++; return s.err }
 
-// lockedFS.Sync is the one place every protocol's flush arrives: it calls the
+// The lockedfs wrapper's Sync is the one place every protocol's flush arrives: it calls the
 // driver's Sync and returns its error, and says nothing for a driver without one.
 func TestLockedFSSyncReachesTheDriverAndReturnsItsError(t *testing.T) {
 	d := &syncingFS{}
-	s, ok := lockFS(d).(interface{ Sync() error })
+	s, ok := lockedfs.Lock(d).(interface{ Sync() error })
 	if !ok {
 		t.Fatal("the locked driver has no Sync")
 	}
@@ -147,7 +148,7 @@ func TestLockedFSSyncReachesTheDriverAndReturnsItsError(t *testing.T) {
 		t.Errorf("a failing driver Sync was returned as %v", err)
 	}
 	// A driver with no Sync has nothing held back.
-	if err := lockFS(plainFS{}).(interface{ Sync() error }).Sync(); err != nil {
+	if err := lockedfs.Lock(plainFS{}).(interface{ Sync() error }).Sync(); err != nil {
 		t.Errorf("Sync on a driver without one = %v", err)
 	}
 }

@@ -13,6 +13,7 @@ import (
 	"testing"
 
 	"github.com/go-filesystems/hfsplus"
+	"github.com/go-filesystems/lockedfs"
 )
 
 func TestParseHFSPlusDurability(t *testing.T) {
@@ -310,11 +311,11 @@ func TestHFSPlusDurabilityChangeIsSerialisedWithWriters(t *testing.T) {
 	r := start(t, onlyProtocol(t, t.TempDir(), "smb",
 		fmt.Sprintf("share \"attic\" {\n  image = %q\n  hfsplus_writable_max = \"8M\"\n}\n", hclPath(path))))
 	cur := r.srv.currentShares()[0]
-	l, ok := cur.fsys.(interface{ lock() *sync.Mutex })
+	mu, ok := lockedfs.Mutex(cur.fsys)
 	if !ok {
 		t.Fatal("the writable driver has no image lock")
 	}
-	probe := &lockProbe{mu: l.lock(), d: hfsplus.DurabilityStrict}
+	probe := &lockProbe{mu: mu, d: hfsplus.DurabilityStrict}
 	sh := &share{fsys: cur.fsys, hfsVol: probe, block: cur.block}
 	b := sh.block
 	for _, s := range []string{"lazy", "mounted", "strict"} {

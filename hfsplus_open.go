@@ -14,6 +14,7 @@ import (
 
 	"github.com/go-filesystems/hfsplus"
 	filesystem "github.com/go-filesystems/interface"
+	"github.com/go-filesystems/lockedfs"
 )
 
 // defaultHFSPlusWritableMax is hfsplus_writable_max when a share does not say.
@@ -129,11 +130,10 @@ func (s *share) setHFSPlusDurability(b shareBlock) error {
 		return nil
 	}
 	d := hfsplusDurability(b)
-	l, ok := s.fsys.(interface{ lock() *sync.Mutex })
+	mu, ok := lockedfs.Mutex(s.fsys)
 	if !ok {
 		return nil
 	}
-	mu := l.lock()
 	mu.Lock()
 	defer mu.Unlock()
 	if s.hfsVol.Durability() == d {

@@ -49,7 +49,7 @@ type share struct {
 	// share's driver allows read-only path calls (Stat, Open, Close) beside
 	// each other, and beside ReadAt and WriteAt. Only openDirectory sets it:
 	// osfs documents "safe for concurrent use" (osfs@v0.3.0 osfs.go:89-90), and
-	// every image driver sits behind lockFS (server.go:512), whose one mutex
+	// every image driver sits behind lockedfs (server.go:512), whose one mutex
 	// exists because the interface promises only ReadAt and non-overlapping
 	// WriteAt as concurrent (interface@v0.5.0 interface.go:353, 426-432).
 	concurrentPathOps bool

@@ -144,7 +144,7 @@ func serveNFS(s *server, p *protocol, ln net.Listener) error {
 // before capacity and access. WithConcurrentPathOps is the embedder's word that
 // the driver's read-only path calls are safe beside each other: it is given on
 // the share's own flag (set by openDirectory for a host tree), never for an
-// image driver, which lockFS serialises. See share.concurrentPathOps.
+// image driver, which lockedfs serialises. See share.concurrentPathOps.
 func exportOptions(sh *share) []nfs.ExportOption {
 	if sh.concurrentPathOps {
 		return []nfs.ExportOption{nfs.WithConcurrentPathOps()}

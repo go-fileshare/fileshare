@@ -123,7 +123,7 @@ func TestUnstorableTimesEndToEnd(t *testing.T) {
 
 // A writable image whose driver CAN set and report times (ext4 v0.5.0
 // metadata.go:93 and times.go:41): the access and write times a client sets are
-// applied, in every mode, and read back over SMB. Before lockFS carried
+// applied, in every mode, and read back over SMB. Before lockedfs carried
 // MetadataSetter they were dropped.
 func TestSMBAppliesTheTimesAClientSetsOnAnImage(t *testing.T) {
 	needUsers(t)

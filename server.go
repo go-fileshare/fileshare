@@ -24,6 +24,7 @@ import (
 
 	"github.com/go-filesystems/detect"
 	filesystem "github.com/go-filesystems/interface"
+	"github.com/go-filesystems/lockedfs"
 
 	filesystem_exfat "github.com/go-filesystems/exfat"
 	filesystem_ext4 "github.com/go-filesystems/ext4"
@@ -618,7 +619,7 @@ func (s *server) openImage(sh *share, b shareBlock) error {
 	// WritableFile -- and with them the positional read and write paths,
 	// measured at ~70x the whole-file fallback. The file is closed
 	// alongside instead.
-	sh.fsys = lockFSImage(fsys, f)
+	sh.fsys = lockedfs.LockImage(fsys, f)
 	sh.kind = kind
 	// Remembered so `check` can say it: a driver that was NAMED was not
 	// checked against the image's magic the way a found one was, and a

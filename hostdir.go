@@ -22,7 +22,7 @@ import (
 // the tree is refused by the kernel-backed root rather than by a string test
 // here. A client that plants a link to /etc gets a link it cannot follow.
 //
-// ⛔ It is NOT wrapped in lockFS. That lock exists because an image driver
+// ⛔ It is NOT wrapped in lockedfs. That lock exists because an image driver
 // owns one *os.File and promises nothing about two calls at once; a host
 // tree is the kernel's, which serialises what must be serialised per call and
 // no more. Wrapping it would put one mutex in front of every file of every

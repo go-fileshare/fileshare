@@ -243,6 +243,41 @@ an address). `Set-SmbClientConfiguration -BlockNTLM $true` makes a client refuse
 the fallback. How the ticket is obtained without a password is the identity
 provider's side, not this server's.
 
+## SMB: signing and encryption required of every client
+
+```hcl
+serve "smb" {
+  addr               = "0.0.0.0:445"
+  require_signing    = true    # [MS-SMB2] 3.3.5.4: NEGOTIATE says signing is required
+  require_encryption = true    # 3.3.5.5: a client that cannot encrypt is refused at SESSION_SETUP
+}
+```
+
+`require_signing` makes the server the one that insists on message signing: a
+request that arrives neither signed nor encrypted is refused, whether or not the
+client asked for signing. `require_encryption` encrypts every session (SMB 3.0
+and later): a client that cannot -- SMB 2.1,
+or no cipher in common -- is refused with `STATUS_ACCESS_DENIED`, and one that can
+is told to encrypt every message. Both are **per `serve "smb"` block, not per
+share**, because the SMB library has signing only as a server setting.
+
+**Defaults.** Left out, each is **true on an address that is not loopback**
+(`0.0.0.0`, `:445`, a LAN address) and false on loopback; an explicit value wins
+either way. Both are accepted only on the smb block. `check` prints what SMB asks
+of every client, and the server says so at startup. This is the **breaking part**
+of the release that introduced it: an SMB 2.1 client, or an old appliance that
+cannot encrypt, no longer connects to a non-loopback address until the config
+says `require_encryption = false` (and `require_signing = false` for a client
+that cannot sign). Windows 8 and later, macOS and the Linux kernel client all
+sign and encrypt. The server serves only SMB 2.1 and 3.x, so there is no
+dialect setting to conflict with `require_encryption`: the client's dialect is
+what decides, at the session.
+
+Measured on macOS with `mount_smbfs` and `smbutil statshares -m`: required gives
+`SIGNING_REQUIRED TRUE`, `SIGNING_ON TRUE`, `SMB_CURR_ENCRYPT_ALGORITHM AES-128-GCM`;
+`require_encryption = false` gives `OFF`; the loopback default gives signing off
+(`go test -tags macmount -run TestMacMount .`).
+
 ## The configuration
 
 ```hcl

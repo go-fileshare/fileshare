@@ -340,6 +340,10 @@ func report(cmd *cobra.Command, cfg *config) error {
 		}
 	}
 
+	if b := cfg.serveBlockFor("smb"); b != nil {
+		fmt.Fprintf(out, "\nSMB asks of every client: %s\n", b.smbPolicy())
+	}
+
 	fmt.Fprintln(out)
 	// What each person can PROVE, and therefore which protocols they can use.
 	//

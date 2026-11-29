@@ -482,6 +482,15 @@ type serveBlock struct {
 	// load without one. Left out, SMB takes both, Kerberos first.
 	NTLM *bool `hcl:"ntlm,optional"`
 
+	// RequireSigning and RequireEncryption, on the smb serve block, make the
+	// server insist on SMB message signing and on encryption of EVERY client
+	// ([MS-SMB2] 3.3.5.4 and 3.3.5.5; see serve_smb.go). Left out, each is true
+	// on an address that is not loopback and false on loopback; an explicit
+	// value wins either way. They are per server, not per share: the smb
+	// library has signing only as a server setting.
+	RequireSigning    *bool `hcl:"require_signing,optional"`
+	RequireEncryption *bool `hcl:"require_encryption,optional"`
+
 	// Identity = "certificate" makes NFS take the caller's identity from the
 	// client certificate -- the FreeBSD / draft-cel-nfsv4-rpc-tls-othername
 	// otherName user@domain, as go-authn/bridge issues after an identity
@@ -524,6 +533,35 @@ type serveBlock struct {
 	TrustedProxies []string `hcl:"trusted_proxies,optional"`
 
 	proxies []netip.Prefix
+}
+
+// requireSigning is whether this serve block makes SMB clients sign: what the
+// block says, and otherwise yes on every address but loopback.
+func (b *serveBlock) requireSigning() bool {
+	if b.RequireSigning != nil {
+		return *b.RequireSigning
+	}
+	return !loopback(b.Addr)
+}
+
+// requireEncryption is requireSigning's twin for encryption.
+func (b *serveBlock) requireEncryption() bool {
+	if b.RequireEncryption != nil {
+		return *b.RequireEncryption
+	}
+	return !loopback(b.Addr)
+}
+
+// smbPolicy says, for the line `check` and the server print, what SMB asks of
+// every client.
+func (b *serveBlock) smbPolicy() string {
+	say := func(on bool, what string) string {
+		if on {
+			return what + " required"
+		}
+		return what + " not required"
+	}
+	return say(b.requireSigning(), "signing") + ", " + say(b.requireEncryption(), "encryption")
 }
 
 // stsOn reports whether the configuration serves STS.
@@ -835,6 +873,9 @@ func (c *config) check() error {
 			if !*s.NTLM && c.Kerberos == nil {
 				return errNTLMOffNeedsKerberos
 			}
+		}
+		if (s.RequireSigning != nil || s.RequireEncryption != nil) && s.Protocol != "smb" {
+			return fmt.Errorf("serve %q sets require_signing or require_encryption, which are for SMB", s.Protocol)
 		}
 		// Asked of the deployment, not only of the protocol: NFS tells
 		// people apart with a kerberos block, or with identities from

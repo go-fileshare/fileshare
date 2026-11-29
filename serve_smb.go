@@ -39,6 +39,16 @@ func serveSMB(s *server, p *protocol, ln net.Listener) error {
 			}
 		}
 	}
+	// [MS-SMB2] 3.3.5.4: RequireSigning puts SMB2_NEGOTIATE_SIGNING_REQUIRED in
+	// the NEGOTIATE response, so a request that is neither signed nor encrypted
+	// is refused. EncryptData is 3.3.5.5 steps 1-2 and 3.3.5.5.3 step 10: a client
+	// that cannot encrypt (SMB 2.1, or no cipher in common) is refused at
+	// SESSION_SETUP, and the rest are told to encrypt every message.
+	if b := s.cfg.serveBlockFor("smb"); b != nil {
+		srv.RequireSigning = b.requireSigning()
+		srv.EncryptData = b.requireEncryption()
+		fmt.Fprintf(s.out, "smb: %s\n", b.smbPolicy())
+	}
 	if err := s.smbKerberos(srv); err != nil {
 		return err
 	}

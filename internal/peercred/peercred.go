@@ -2,7 +2,8 @@
 
 // Package peercred is gRPC transport credentials for a unix socket that say
 // WHO is at the other end: the uid, gid and pid the kernel recorded for the
-// peer when it connected (SO_PEERCRED on Linux, LOCAL_PEERCRED on macOS).
+// peer when it connected (SO_PEERCRED on Linux, LOCAL_PEERCRED on macOS and
+// FreeBSD, read by github.com/go-authn/peercred).
 //
 // ⛔ grpc-go's credentials/local does not do this. It tells a unix socket from
 // a TCP one and reports a security level, and the uid is not in its AuthInfo
@@ -24,6 +25,7 @@ import (
 	"net"
 	"sync"
 
+	lib "github.com/go-authn/peercred"
 	"google.golang.org/grpc/credentials"
 	"google.golang.org/grpc/peer"
 )
@@ -96,17 +98,16 @@ func RequireServer(uid uint32) credentials.TransportCredentials {
 
 // ErrNotUnix is returned for a connection that is not a unix socket: only a
 // unix socket has a peer the kernel can name.
-var ErrNotUnix = errors.New("peercred: not a unix socket connection")
+var ErrNotUnix = lib.ErrNotUnix
 
 func (c *creds) handshake(conn net.Conn) (net.Conn, AuthInfo, error) {
-	uc, ok := conn.(*net.UnixConn)
-	if !ok {
-		return nil, AuthInfo{}, fmt.Errorf("%w (%T)", ErrNotUnix, conn)
-	}
-	uid, gid, pid, err := peerOf(uc)
+	// The lookup itself is github.com/go-authn/peercred's, shared with theca: a
+	// lookup that fails, or that the system cannot answer, is an error here.
+	cr, err := lib.Of(conn)
 	if err != nil {
 		return nil, AuthInfo{}, fmt.Errorf("peercred: reading the peer's credentials: %w", err)
 	}
+	uid, gid, pid := cr.UID, cr.GID, cr.PID
 	return conn, AuthInfo{
 		// The bytes never leave the kernel, which is what the local
 		// credentials of grpc-go call PrivacyAndIntegrity for a unix socket.

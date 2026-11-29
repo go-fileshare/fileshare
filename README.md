@@ -1899,7 +1899,7 @@ and SquashFS have none. hfsplus implements `Chtimes`, `Chmod` and `Chown`
 (v0.8.0), and since v0.44.0 (hfsplus v0.9.0) an HFS+ image share can be opened
 writable, so a time set over SMB is stored there; since v0.45.1 only when the
 share sets `hfsplus_writable_max` (see the next section).
-`lockFS` carries `Chtimes` (and `Chmod`,
+`lockedfs.Lock` carries `Chtimes` (and `Chmod`,
 `Chown`) exactly when the driver
 has it, under the image's one lock. Windows Explorer and `robocopy /COPY:T` send
 a CreationTime; Linux `touch -d` and `cp -p` send only access and write times
@@ -2013,7 +2013,7 @@ A failed sync is returned to the client as an I/O error (SMB
 success. It stays one where the sync is the volume's or the image's: hfsplus
 latches the failure (`ErrVolumeFailed`; go-filesystems/hfsplus#42), and for the
 image drivers (fat32, exfat, ext4, ntfs, ufs) the first failed fsync of the image,
-whether from `lockedFS.Sync` or from a positional file handle's own `Sync`, is
+whether from the lock wrapper's `Sync` or from a positional file handle's own `Sync`, is
 latched until the share is reopened, so a retried flush or COMMIT, on that handle
 or any other, is refused too instead of being told its data is durable because
 the kernel forgot an fsync error. At
@@ -2164,7 +2164,7 @@ does. A READ then takes one shared lock around the attributes, the open, the
 `ReadAt`, the close and the post-op attributes, so READs of any connection never
 wait for each other, while every mutating call stays exclusive and a WRITE never
 overlaps a READ in the driver (a test counts both). An **image** share is not
-given the option: it sits behind `lockFS`, and the interface promises only
+given the option: it sits behind `lockedfs.LockImage`, and the interface promises only
 `ReadAt` and non-overlapping `WriteAt` as concurrent. The decision is the
 `share.concurrentPathOps` field, set by `openDirectory` and nowhere else.
 

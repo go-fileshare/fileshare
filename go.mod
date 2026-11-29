@@ -26,12 +26,13 @@ require (
 	github.com/go-filesystems/apfs v0.6.0
 	github.com/go-filesystems/btrfs v0.5.0
 	github.com/go-filesystems/detect v0.5.1
-	github.com/go-filesystems/exfat v0.6.0
-	github.com/go-filesystems/ext4 v0.5.0
-	github.com/go-filesystems/fat32 v0.13.0
+	github.com/go-filesystems/exfat v0.8.0
+	github.com/go-filesystems/ext4 v0.7.4
+	github.com/go-filesystems/fat32 v0.14.0
 	github.com/go-filesystems/hfsplus v0.12.1
 	github.com/go-filesystems/interface v0.6.0
 	github.com/go-filesystems/iso9660 v0.5.0
+	github.com/go-filesystems/lockedfs v0.2.0
 	github.com/go-filesystems/nfs v0.14.0
 	github.com/go-filesystems/ntfs v0.5.0
 	github.com/go-filesystems/osfs v0.4.0
@@ -114,7 +115,7 @@ require (
 	github.com/go-ldap/ldap/v3 v3.4.15 // indirect
 	github.com/go-logr/logr v1.4.4 // indirect
 	github.com/go-logr/stdr v1.2.2 // indirect
-	github.com/go-volumes/safeio v0.0.0-20261101001828-0e1734761f39 // indirect
+	github.com/go-volumes/safeio v0.1.1 // indirect
 	github.com/goccy/go-json v0.11.2 // indirect
 	github.com/google/go-cmp v0.7.0 // indirect
 	github.com/google/uuid v1.6.0 // indirect

@@ -22,6 +22,7 @@ import (
 	"github.com/cloudsoda/go-smb2"
 	fat32 "github.com/go-filesystems/fat32"
 	filesystem "github.com/go-filesystems/interface"
+	"github.com/go-filesystems/lockedfs"
 	"github.com/go-filesystems/osfs"
 	"github.com/go-filesystems/remote"
 	ufs "github.com/go-filesystems/ufs"
@@ -395,10 +396,10 @@ func TestADriverWithoutTimesIsServedAsBefore(t *testing.T) {
 	}
 	file.Close()
 
-	if _, ok := lockFS(plainFS{}).(filesystem.TimesReader); ok {
-		t.Error("lockFS invented TimesReader for a driver without it")
+	if _, ok := lockedfs.Lock(plainFS{}).(filesystem.TimesReader); ok {
+		t.Error("lockedfs.Lock invented TimesReader for a driver without it")
 	}
-	un := &unionFS{entries: []unionEntry{{name: "u", fsys: lockFS(plainFS{})}}}
+	un := &unionFS{entries: []unionEntry{{name: "u", fsys: lockedfs.Lock(plainFS{})}}}
 	if _, err := un.Times("/u/a.txt"); !errors.Is(err, errors.ErrUnsupported) {
 		t.Errorf("union Times over a driver without it: %v, want ErrUnsupported", err)
 	}

@@ -1431,8 +1431,9 @@ provisioner {
 ```
 
 - **One uid, read from the kernel.** The socket's peer is identified with
-  `SO_PEERCRED` at the handshake (grpc-go's `credentials/local` does not
-  report it), and anybody but `client_uid` — root included — is
+  `SO_PEERCRED` at the handshake, through
+  [go-authn/peercred](https://github.com/go-authn/peercred) (grpc-go's
+  `credentials/local` does not report it), and anybody but `client_uid` — root included — is
   `PERMISSION_DENIED` before a byte of the request is decoded. The socket is
   0660 `root:<group>`, in a directory the provisioner owns and nobody else may
   write.

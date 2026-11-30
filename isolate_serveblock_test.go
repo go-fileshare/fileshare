@@ -12,6 +12,7 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 )
 
 func boolp(b bool) *bool { return &b }
@@ -103,7 +104,9 @@ func TestIsolatedParentRefusesWhenNothingServesAShare(t *testing.T) {
 	defer out.Close()
 	childExe = func() (string, error) { return "/nonexistent/never-run", nil }
 	t.Cleanup(func() { childExe = os.Executable })
-	err = runIsolated(context.Background(), cfg, out, nil)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	err = runIsolated(ctx, cfg, out, nil)
 	if err == nil || !strings.Contains(err.Error(), "nothing to run") {
 		t.Fatalf("want a refusal, got %v", err)
 	}
@@ -136,7 +139,11 @@ func TestIsolatedParentSkipsAProtocolWithNoShares(t *testing.T) {
 // stream has one consumer.
 func TestIsolateRefusesSSF(t *testing.T) {
 	cfg := &config{SSF: &ssfBlock{}, Shares: []shareBlock{{Name: "t"}}, Serves: []serveBlock{{Protocol: "webdav", Addr: "127.0.0.1:0"}}}
-	if err := runIsolated(context.Background(), cfg, os.Stdout, nil); err == nil || !strings.Contains(err.Error(), "ssf") {
+	childExe = func() (string, error) { return "/nonexistent/never-run", nil }
+	t.Cleanup(func() { childExe = os.Executable })
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := runIsolated(ctx, cfg, os.Stdout, nil); err == nil || !strings.Contains(err.Error(), "ssf") {
 		t.Errorf("the parent: %v", err)
 	}
 }
@@ -150,7 +157,7 @@ func TestServeOneRefusesSSFAndAnEmptyShareList(t *testing.T) {
 	for _, tc := range []struct {
 		name, cfg, only, want string
 	}{
-		{"an ssf block", share + serve + "ssf {\n  stream_url = \"https://x\"\n}\n", "t", "ssf"},
+		{"an ssf block", share + serve + "oidc {\n  issuer = \"https://idp.example\"\n  audience = \"fileshare\"\n}\nssf {\n  audience = \"a\"\n  state_file = \"" + hclPath(dir) + "/ssf.json\"\n  transmitter = \"https://x\"\n  token_file = \"" + hclPath(dir) + "/tok\"\n}\n", "t", "ssf"},
 		{"no share of that name", share + serve, "nope", "no shares"},
 	} {
 		cfgPath := write(t, dir, "c.hcl", tc.cfg)

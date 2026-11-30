@@ -4,7 +4,10 @@ package main
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"io"
+	"net"
 	"net/netip"
 	"os"
 	"reflect"
@@ -105,6 +108,30 @@ func TestIsolatedParentRefusesAProtocolWithNoShares(t *testing.T) {
 	err = runIsolated(context.Background(), cfg, out, nil)
 	if err == nil || !strings.Contains(err.Error(), "no share") {
 		t.Fatalf("want a refusal naming the missing shares, got %v", err)
+	}
+}
+
+func TestUnlessClosed(t *testing.T) {
+	boom := errors.New("boom")
+	if unlessClosed(nil) != nil || unlessClosed(net.ErrClosed) != nil || unlessClosed(fmt.Errorf("serve: %w", net.ErrClosed)) != nil {
+		t.Error("a listener closed on purpose is a clean exit")
+	}
+	if got := unlessClosed(boom); got != boom {
+		t.Errorf("a real failure was swallowed: %v", got)
+	}
+}
+
+// A child told to serve a block the configuration does not have refuses.
+func TestServeOneRefusesAMissingServeBlock(t *testing.T) {
+	dir := t.TempDir()
+	cfgPath := write(t, dir, "c.hcl", "share \"t\" {\n  directory = \""+hclPath(dir)+"\"\n}\nserve \"webdav\" {\n  addr = \"127.0.0.1:0\"\n  plaintext = true\n}\n")
+	root := newRootCmd()
+	root.SetArgs([]string{"--config", cfgPath, "serve-one", "--protocol", "webdav", "--addr", "127.0.0.1:0", "--serve-index", "7", "--share-only", "t"})
+	root.SetOut(io.Discard)
+	root.SetErr(io.Discard)
+	err := root.Execute()
+	if err == nil || !strings.Contains(err.Error(), "serve block") {
+		t.Fatalf("want a refusal naming the serve block, got %v", err)
 	}
 }
 

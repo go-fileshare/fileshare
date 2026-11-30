@@ -204,6 +204,15 @@ func childServeBlocks(serves []serveBlock, protocolName, addr string, index int)
 	return []serveBlock{b}, nil
 }
 
+// unlessClosed is what a child's serve returns when its listener was closed on
+// purpose (the parent stopped it): that is a clean exit, anything else is not.
+func unlessClosed(err error) error {
+	if err != nil && !errors.Is(err, net.ErrClosed) {
+		return err
+	}
+	return nil
+}
+
 // newServeOneCmd is what a child runs. It is hidden because a person does not
 // type it: the parent does.
 func newServeOneCmd(o *options) *cobra.Command {
@@ -267,10 +276,7 @@ func newServeOneCmd(o *options) *cobra.Command {
 			defer stop()
 			go func() { <-ctx.Done(); ln.Close() }()
 			// The same TLS wrapping the parent's generation gives a listener.
-			if err := p.serve(srv, p, srv.tlsListener(protocolName, ln)); err != nil && !errors.Is(err, net.ErrClosed) {
-				return err
-			}
-			return nil
+			return unlessClosed(p.serve(srv, p, srv.tlsListener(protocolName, ln)))
 		},
 	}
 	cmd.Flags().StringVar(&protocolName, "protocol", "", "the protocol to serve")

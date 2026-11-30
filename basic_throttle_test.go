@@ -6,6 +6,7 @@ package main
 
 import (
 	"fmt"
+	"io"
 	"net/http"
 	"testing"
 	"time"
@@ -40,8 +41,22 @@ serve "webdav" { addr = "127.0.0.1:0" }
 `, hclPath(pw), hclPath(img)))
 	addr := r.addrs["webdav"]
 
+	// A request with no credentials is the challenge round-trip every client
+	// starts with: it is not a failure and is never counted.
+	for i := 0; i < basicFailsPerSource+basicFailsPerName; i++ {
+		for _, path := range []string{"/open/b.txt", "/"} {
+			res, err := http.Get("http://" + addr + path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			res.Body.Close()
+			if res.StatusCode != http.StatusUnauthorized {
+				t.Fatalf("no credentials on %s: %d, want 401", path, res.StatusCode)
+			}
+		}
+	}
 	if c := basicGet(t, addr, "eli", "swordfish"); c != http.StatusOK {
-		t.Fatalf("the right password before any failure: %d", c)
+		t.Fatalf("the right password before any failure (after credential-less requests): %d", c)
 	}
 	for i := 0; i < basicFailsPerName; i++ {
 		if c := basicGet(t, addr, "eli", fmt.Sprintf("guess-%d", i)); c != http.StatusUnauthorized {
@@ -53,6 +68,21 @@ serve "webdav" { addr = "127.0.0.1:0" }
 	}
 	if c := basicGet(t, addr, "eli", "swordfish"); c != http.StatusTooManyRequests {
 		t.Errorf("the right password during the window: %d, want 429", c)
+	}
+	// The refusal is the 429 alone, on a share and on the index: no challenge
+	// body written after it.
+	for _, path := range []string{"/open/b.txt", "/"} {
+		req, _ := http.NewRequest(http.MethodGet, "http://"+addr+path, nil)
+		req.SetBasicAuth("eli", "swordfish")
+		res, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		body, _ := io.ReadAll(res.Body)
+		res.Body.Close()
+		if res.StatusCode != http.StatusTooManyRequests || string(body) != "too many failed attempts\n" || res.Header.Get("Retry-After") != "60" {
+			t.Errorf("%s while throttled: %d %q Retry-After %q", path, res.StatusCode, body, res.Header.Get("Retry-After"))
+		}
 	}
 
 	// Per source: many names, one address.

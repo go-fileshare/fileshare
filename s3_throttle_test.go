@@ -6,8 +6,32 @@ package main
 
 import (
 	"net/http"
+	"net/http/httptest"
 	"testing"
 )
+
+// Only a 403 whose error code is about the key or the signature is a guess.
+func TestSigWatchCountsOnlySignatureRefusals(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		status int
+		body   string
+		want   bool
+	}{
+		{"bad signature", http.StatusForbidden, "<Code>SignatureDoesNotMatch</Code>", true},
+		{"unknown key", http.StatusForbidden, "<Code>InvalidAccessKeyId</Code>", true},
+		{"a policy refusal", http.StatusForbidden, "<Code>AccessDenied</Code>", false},
+		{"the words in a success", http.StatusOK, "SignatureDoesNotMatch", false},
+		{"the words in a 400", http.StatusBadRequest, "InvalidAccessKeyId", false},
+	} {
+		w := &sigWatch{ResponseWriter: httptest.NewRecorder()}
+		w.WriteHeader(tc.status)
+		w.Write([]byte(tc.body))
+		if got := w.badSignature(); got != tc.want {
+			t.Errorf("%s: %v, want %v", tc.name, got, tc.want)
+		}
+	}
+}
 
 // A static-key S3 client guesses a password with every signature, so the same
 // throttle that answers Basic guesses answers these: a source past its failures

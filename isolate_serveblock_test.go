@@ -141,6 +141,30 @@ func TestIsolateRefusesSSF(t *testing.T) {
 	}
 }
 
+// A child refuses an ssf block and a share list that names nothing the
+// configuration has, before it opens anything.
+func TestServeOneRefusesSSFAndAnEmptyShareList(t *testing.T) {
+	dir := t.TempDir()
+	serve := "serve \"webdav\" {\n  addr = \"127.0.0.1:0\"\n  plaintext = true\n}\n"
+	share := "share \"t\" {\n  directory = \"" + hclPath(dir) + "\"\n}\n"
+	for _, tc := range []struct {
+		name, cfg, only, want string
+	}{
+		{"an ssf block", share + serve + "ssf {\n  stream_url = \"https://x\"\n}\n", "t", "ssf"},
+		{"no share of that name", share + serve, "nope", "no shares"},
+	} {
+		cfgPath := write(t, dir, "c.hcl", tc.cfg)
+		root := newRootCmd()
+		root.SetArgs([]string{"--config", cfgPath, "serve-one", "--protocol", "webdav", "--addr", "127.0.0.1:1", "--serve-index", "0", "--share-only", tc.only})
+		root.SetOut(io.Discard)
+		root.SetErr(io.Discard)
+		err := root.Execute()
+		if err == nil || !strings.Contains(err.Error(), tc.want) {
+			t.Errorf("%s: want a refusal naming %q, got %v", tc.name, tc.want, err)
+		}
+	}
+}
+
 // The exec'd child keeps what the PARENT's serve block says, on the path the
 // command really takes: the configuration it is about to serve is asserted
 // through the seam, one case per protocol.

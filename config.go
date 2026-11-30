@@ -526,10 +526,11 @@ type serveBlock struct {
 	// needs sts, or nobody could sign at all. Default true.
 	StaticKeys *bool `hcl:"static_keys,optional"`
 	// TrustedProxies are the addresses or CIDRs of the reverse proxies in
-	// front of this listener (the ones plaintext = true is for). Only a
-	// request that arrives FROM one is believed about its client, through
-	// X-Forwarded-For: STS counts requests per client with it. Without the
-	// list every client behind a proxy is one source.
+	// front of this listener (the ones plaintext = true is for), for webdav and
+	// s3. Only a request that arrives FROM one is believed about its client,
+	// through X-Forwarded-For: the failed-password throttle and STS count per
+	// client with it. Without the list every client behind a proxy is one
+	// source, and one client's failures throttle them all.
 	TrustedProxies []string `hcl:"trusted_proxies,optional"`
 
 	proxies []netip.Prefix
@@ -626,8 +627,8 @@ func (c *config) checkSTS() error {
 	for i := range c.Serves {
 		b := &c.Serves[i]
 		if len(b.TrustedProxies) > 0 {
-			if !(b.Protocol == "s3" && b.STS) {
-				return fmt.Errorf("%s: trusted_proxies is for s3 with sts = true, where it says who asked", b.Protocol)
+			if b.Protocol != "s3" && b.Protocol != "webdav" {
+				return fmt.Errorf("%s: trusted_proxies is for webdav and s3, the protocols that sit behind an HTTP proxy, where it says who asked", b.Protocol)
 			}
 			b.proxies = nil
 			for _, e := range b.TrustedProxies {

@@ -77,12 +77,12 @@ type server struct {
 	oidcAccess *oidc.Verifier
 	sts        *stsStore
 
-	// basic counts failed HTTP Basic logins (basic_throttle.go).
-	// refusalNanos is the moving average of a known name's refusal, which an
-	// unknown name spends (dummyVerify).
-	refusalNanos atomic.Int64
-	basicOnce    sync.Once
-	basic        *basicThrottle
+	// basic counts failed password logins (basic_throttle.go); refusals is
+	// how long refusing a known name takes, per source, which an unknown name
+	// spends (dummyVerify).
+	refusals  refusalTimes
+	basicOnce sync.Once
+	basic     *authThrottle
 
 	// hostKeyFile is the SFTP identity, when the configuration named one, and
 	// trustedCAFile the authorities whose certificates are accepted.
@@ -774,7 +774,7 @@ func (s *server) matches(user, password string) bool {
 	start := time.Now()
 	err := id.Verify(password)
 	if err != nil {
-		s.learnRefusal(time.Since(start))
+		s.refusals.learn(id.Where(), time.Since(start))
 	}
 	return err == nil
 }
@@ -783,27 +783,37 @@ func (s *server) matches(user, password string) bool {
 // a variable so a test can see it.
 var dummySleep = time.Sleep
 
-// learnRefusal keeps a moving average of what refusing a known name took.
-func (s *server) learnRefusal(d time.Duration) {
-	old := s.refusalNanos.Load()
-	if old == 0 {
-		s.refusalNanos.Store(int64(d))
-		return
+// seedRefusals measures, once per source of people the configuration file
+// itself holds, how long a refusal takes -- a wrong password against a local
+// hash is safe to try. A source that is asked over a network (a bind with a
+// wrong password counts toward a user's lockout) is never probed: it is
+// learned from real refusals, and assumed refusalUnseeded until then.
+func (s *server) seedRefusals(who map[string]*directory.Identity) {
+	local := hclSource(s.cfg).Describe()
+	for _, id := range who {
+		if w := id.Where(); w == local && !s.refusals.known(w) {
+			start := time.Now()
+			id.Verify("\x00fileshare seed: not a password")
+			s.refusals.learn(w, time.Since(start))
+		}
 	}
-	s.refusalNanos.Store((old*7 + int64(d)) / 8)
 }
 
 // dummyVerify is what an unknown name costs: a constant-time comparison against
-// a fixed value, then the time a known name's refusal has been taking. It never
-// touches a real account: a bind with a wrong password counts toward that
-// user's lockout in the directory and is logged against them, so spraying
-// unknown names must not make any.
+// a fixed value, then the time a refusal takes at the source a name would have
+// gone to -- the source of a person picked at random, so that the delays an
+// attacker sees have the mix known names have. It never touches a real
+// account: a bind with a wrong password counts toward that user's lockout in
+// the directory and is logged against them.
 func (s *server) dummyVerify(password string) {
 	got, want := sha256.Sum256([]byte(password)), sha256.Sum256([]byte("fileshare dummy credential"))
 	subtle.ConstantTimeCompare(got[:], want[:])
-	if d := time.Duration(s.refusalNanos.Load()); d > 0 {
-		dummySleep(d)
+	where := ""
+	for _, id := range s.people() { // map order is random: one is enough
+		where = id.Where()
+		break
 	}
+	dummySleep(s.refusals.of(where))
 }
 
 // keysFor is what SFTP asks. The lines a directory holds are parsed here,

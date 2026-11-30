@@ -43,7 +43,7 @@ serve "webdav" { addr = "127.0.0.1:0" }
 
 	// A request with no credentials is the challenge round-trip every client
 	// starts with: it is not a failure and is never counted.
-	for i := 0; i < basicFailsPerSource+basicFailsPerName; i++ {
+	for i := 0; i < basicFailsPerSource+basicFailsPerPair; i++ {
 		for _, path := range []string{"/open/b.txt", "/"} {
 			res, err := http.Get("http://" + addr + path)
 			if err != nil {
@@ -58,13 +58,13 @@ serve "webdav" { addr = "127.0.0.1:0" }
 	if c := basicGet(t, addr, "eli", "swordfish"); c != http.StatusOK {
 		t.Fatalf("the right password before any failure (after credential-less requests): %d", c)
 	}
-	for i := 0; i < basicFailsPerName; i++ {
+	for i := 0; i < basicFailsPerPair; i++ {
 		if c := basicGet(t, addr, "eli", fmt.Sprintf("guess-%d", i)); c != http.StatusUnauthorized {
 			t.Fatalf("guess %d: %d, want 401", i, c)
 		}
 	}
 	if c := basicGet(t, addr, "eli", "guess-next"); c != http.StatusTooManyRequests {
-		t.Errorf("after %d failures a guess is answered %d, want 429", basicFailsPerName, c)
+		t.Errorf("after %d failures a guess is answered %d, want 429", basicFailsPerPair, c)
 	}
 	if c := basicGet(t, addr, "eli", "swordfish"); c != http.StatusTooManyRequests {
 		t.Errorf("the right password during the window: %d, want 429", c)
@@ -91,6 +91,100 @@ serve "webdav" { addr = "127.0.0.1:0" }
 	}
 	if c := basicGet(t, addr, "fresh-name", "x"); c != http.StatusTooManyRequests {
 		t.Errorf("a new name from a source past its limit: %d, want 429", c)
+	}
+}
+
+// Nobody can make somebody else's right password fail by failing as them:
+// only a source's own failures count against it.
+func TestOthersFailuresNeverRefuseASource(t *testing.T) {
+	now := time.Unix(1e9, 0)
+	th := newAuthThrottle(func() time.Time { return now })
+	for i := 0; i < basicFailsPerPair+2; i++ {
+		th.fail("2001:db8:ffff::/64", "alice")
+	}
+	// A flood of junk names from many sources: more names than the table
+	// holds, more sources than it holds.
+	for i := 0; i < 3*basicTable; i++ {
+		th.fail(fmt.Sprintf("2001:db8:%x::/64", i), fmt.Sprintf("junk-%d", i))
+	}
+	if th.blocked("192.0.2.9", "alice") {
+		t.Error("a fresh source was refused as alice because of other sources' failures")
+	}
+	if th.blocked("198.51.100.1", "junk-1") {
+		t.Error("a fresh source was refused as a name others failed as")
+	}
+	if !th.blocked("2001:db8:ffff::/64", "alice") {
+		t.Error("a source past its own limit as alice was not refused")
+	}
+	if th.blocked("2001:db8:ffff::/64", "bob") {
+		t.Error("a source was refused as bob for its failures as alice, below its source limit")
+	}
+	// Memory is bounded: the table never holds more than its size.
+	if n := len(th.pair.cur) + len(th.src.cur); n > 2*basicTable {
+		t.Errorf("the tables hold %d keys, bound %d", n, 2*basicTable)
+	}
+	// And it forgets: two minutes on, the source may try again.
+	now = now.Add(2 * time.Minute)
+	if th.blocked("2001:db8:ffff::/64", "alice") {
+		t.Error("still refused two minutes later")
+	}
+}
+
+// Behind a listed proxy the client is who X-Forwarded-For says, so one
+// client's failures do not throttle the others; from an unlisted address the
+// header is ignored.
+func TestWebDAVThrottleCountsTheClientBehindATrustedProxy(t *testing.T) {
+	needUsers(t)
+	dir := t.TempDir()
+	pw := write(t, dir, "eli.pw", "swordfish\n")
+	img := image(t, dir, "open.img", map[string]string{"/b.txt": "b"})
+	r := start(t, fmt.Sprintf(`
+user "eli" { password_file = %q }
+share "open" { image = %q }
+serve "webdav" {
+  addr = "127.0.0.1:0"
+  trusted_proxies = ["127.0.0.1"]
+}
+`, hclPath(pw), hclPath(img)))
+	addr := r.addrs["webdav"]
+	get := func(client, user, password string) int {
+		req, _ := http.NewRequest(http.MethodGet, "http://"+addr+"/open/b.txt", nil)
+		req.Header.Set("X-Forwarded-For", client)
+		req.SetBasicAuth(user, password)
+		res, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		res.Body.Close()
+		return res.StatusCode
+	}
+	for i := 0; i < basicFailsPerSource; i++ {
+		get("203.0.113.1", fmt.Sprintf("n-%d", i), "x")
+	}
+	if c := get("203.0.113.1", "eli", "swordfish"); c != http.StatusTooManyRequests {
+		t.Errorf("the client that failed: %d, want 429", c)
+	}
+	if c := get("203.0.113.2", "eli", "swordfish"); c != http.StatusOK {
+		t.Errorf("another client behind the same proxy: %d, want 200", c)
+	}
+}
+
+func TestRefusalTimesAreKeptPerSource(t *testing.T) {
+	var r refusalTimes
+	if got := r.of("ldap"); got != refusalUnseeded {
+		t.Errorf("an unseen source: %v, want %v", got, refusalUnseeded)
+	}
+	r.learn("file", time.Millisecond)
+	r.learn("ldap", 80*time.Millisecond)
+	if r.of("file") != time.Millisecond || r.of("ldap") != 80*time.Millisecond {
+		t.Errorf("one average per source: file %v ldap %v", r.of("file"), r.of("ldap"))
+	}
+	r.learn("ldap", 160*time.Millisecond)
+	if got := r.of("ldap"); got != (80*7*time.Millisecond+160*time.Millisecond)/8 {
+		t.Errorf("moving average: %v", got)
+	}
+	if !r.known("file") || r.known("other") {
+		t.Error("known")
 	}
 }
 

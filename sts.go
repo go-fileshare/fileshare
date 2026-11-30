@@ -214,14 +214,7 @@ func aggregate(source string) string {
 	return source
 }
 
-func (l *rateLimiter) allow(source string) bool { return l.take(source, true) }
-
-// limited says whether a source is already at its rate, counting nothing: it
-// is what a limiter fed only by FAILURES asks before it lets a request in.
-func (l *rateLimiter) limited(source string) bool { return !l.take(source, false) }
-
-// take is allow, counting the request only when count is set.
-func (l *rateLimiter) take(source string, count bool) bool {
+func (l *rateLimiter) allow(source string) bool {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	now := l.now()
@@ -257,17 +250,13 @@ func (l *rateLimiter) take(source string, count bool) bool {
 		if l.ovCur[key]+weigh(l.ovPrev[key]) >= l.perMinute*stsOverflowFactor {
 			return false
 		}
-		if count {
-			l.ovCur[key]++
-		}
+		l.ovCur[key]++
 		return true
 	}
 	if l.cur[source]+weigh(l.prev[source]) >= l.perMinute {
 		return false
 	}
-	if count {
-		l.cur[source]++
-	}
+	l.cur[source]++
 	return true
 }
 

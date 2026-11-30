@@ -102,7 +102,57 @@ func (h *s3ByUser) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		unsignedS3(w, r)
 		return
 	}
-	srv.ServeHTTP(w, r)
+	// A signature that does not verify is a wrong password, as a Basic login
+	// with one is: counted by the same throttle, for this source only.
+	t := h.server.throttle()
+	src := clientSource(r, h.server.proxiesFor("s3"))
+	if t.blocked(src, user) {
+		refuseThrottled(w)
+		return
+	}
+	watch := &sigWatch{ResponseWriter: w}
+	srv.ServeHTTP(watch, r)
+	if watch.badSignature() {
+		t.fail(src, user)
+	}
+}
+
+// sigWatch passes a response through and notes whether it was the refusal of a
+// signature: a 403 whose error code says the key or the signature is wrong. A
+// 403 for anything else (a policy, a read-only share) is a person at work, not
+// a guess.
+type sigWatch struct {
+	http.ResponseWriter
+	status int
+	head   []byte
+}
+
+func (w *sigWatch) WriteHeader(code int) {
+	if w.status == 0 {
+		w.status = code
+	}
+	w.ResponseWriter.WriteHeader(code)
+}
+
+func (w *sigWatch) Write(b []byte) (int, error) {
+	if w.status == 0 {
+		w.status = http.StatusOK
+	}
+	if w.status == http.StatusForbidden && len(w.head) < 1024 {
+		w.head = append(w.head, b[:min(len(b), 1024-len(w.head))]...)
+	}
+	return w.ResponseWriter.Write(b)
+}
+
+// Unwrap lets http.ResponseController reach the real writer (Flush).
+func (w *sigWatch) Unwrap() http.ResponseWriter { return w.ResponseWriter }
+
+func (w *sigWatch) badSignature() bool {
+	if w.status != http.StatusForbidden {
+		return false
+	}
+	body := string(w.head)
+	return strings.Contains(body, "SignatureDoesNotMatch") || strings.Contains(body, "InvalidAccessKeyId")
 }
 
 // serveSession serves a request signed with temporary credentials. Whether

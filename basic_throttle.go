@@ -4,58 +4,129 @@ package main
 
 import (
 	"net/http"
+	"net/netip"
 	"strings"
+	"sync"
 	"time"
 )
 
-// HTTP Basic is a password a client may guess as fast as the network goes, so
-// every FAILED attempt is counted -- per source address and per name -- and a
-// source or a name at its limit is refused (429) before a password is checked.
-// It is the STS limiter (sts.go), not a second one: same sliding window, same
-// bounded table, fed by failures instead of requests.
+// A password is something a client may guess as fast as the network goes, so
+// every FAILED attempt is counted and a source at its limit is refused (429)
+// before a password is checked. One throttle serves every protocol that checks
+// a password over HTTP (WebDAV Basic, S3 signatures).
 //
-// Per name, so that guesses spread over many addresses still meet a limit; the
-// price is that somebody who knows a name can make that name's logins wait a
-// minute. That is the usual trade and is kept short: one minute, not a lockout.
-// Behind a reverse proxy every client shares the proxy's address, which is why
-// the per-source limit is the larger.
+// ⛔ What is counted is the failures of the SAME SOURCE, never anybody else's:
+//
+//   - per source: the address (an IPv6 one as its /64);
+//   - per (source, name): so that one source cannot hammer one account.
+//
+// There is deliberately no per-name counter shared between sources. One would
+// let any stranger lock a person out by failing as them from anywhere, and the
+// right password would then be refused. Guesses spread over many sources are
+// each bounded by their source's limit; telling those apart from a crowd behind
+// one proxy is what trusted_proxies is for (X-Forwarded-For is believed only
+// from the listed proxies).
+//
+// Memory is bounded: two generations of at most basicTable keys each. A key
+// that finds the table full is NOT tracked -- the throttle fails open for it,
+// so flooding it with names or sources can never refuse somebody else; it can
+// only stop the throttle noticing the flood's own newcomers, which every other
+// bound still covers.
 const (
 	basicFailsPerSource = 30
-	basicFailsPerName   = 10
+	basicFailsPerPair   = 10
 	basicTable          = 10000
 	basicNameMax        = 256
 )
 
-type basicThrottle struct{ src, usr *rateLimiter }
+// failTable counts failures per key in a sliding minute (two generations).
+type failTable struct {
+	mu        sync.Mutex
+	now       func() time.Time
+	limit     int
+	max       int
+	start     time.Time
+	cur, prev map[string]int
+}
 
-func newBasicThrottle(now func() time.Time) *basicThrottle {
-	return &basicThrottle{
-		src: newRateLimiter(now, basicFailsPerSource, basicTable),
-		usr: newRateLimiter(now, basicFailsPerName, basicTable),
+func newFailTable(now func() time.Time, limit, max int) *failTable {
+	return &failTable{now: now, limit: limit, max: max, start: now(), cur: map[string]int{}, prev: map[string]int{}}
+}
+
+// roll ages the generations; the caller holds the lock.
+func (t *failTable) roll() time.Time {
+	now := t.now()
+	switch el := now.Sub(t.start); {
+	case el < 0 || el >= 2*time.Minute:
+		t.start, t.cur, t.prev = now, map[string]int{}, map[string]int{}
+	case el >= time.Minute:
+		t.start, t.prev, t.cur = t.start.Add(time.Minute), t.cur, map[string]int{}
+	}
+	return now
+}
+
+// weight is what a count of the previous minute still weighs now.
+func (t *failTable) weight(prev int, now time.Time) int {
+	left := time.Minute - now.Sub(t.start)
+	return int(int64(prev) * int64(left) / int64(time.Minute))
+}
+
+// over says whether the key has used its failures.
+func (t *failTable) over(key string) bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	now := t.roll()
+	return t.cur[key]+t.weight(t.prev[key], now) >= t.limit
+}
+
+// add counts one failure, unless the table is full of other keys.
+func (t *failTable) add(key string) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.roll()
+	if _, there := t.cur[key]; !there && len(t.cur) >= t.max {
+		return
+	}
+	t.cur[key]++
+}
+
+type authThrottle struct{ src, pair *failTable }
+
+func newAuthThrottle(now func() time.Time) *authThrottle {
+	return &authThrottle{
+		src:  newFailTable(now, basicFailsPerSource, basicTable),
+		pair: newFailTable(now, basicFailsPerPair, basicTable),
 	}
 }
 
-func basicNameKey(name string) string {
+func pairKey(src, name string) string {
 	name = strings.ToLower(name)
 	if len(name) > basicNameMax {
 		name = name[:basicNameMax]
 	}
-	return name
+	return src + "\x00" + name
 }
 
-func (t *basicThrottle) blocked(src, name string) bool {
-	return t.src.limited(src) || t.usr.limited(basicNameKey(name))
+// blocked: this source, or this source as this name, has failed too often.
+func (t *authThrottle) blocked(src, name string) bool {
+	return t.src.over(src) || t.pair.over(pairKey(src, name))
 }
 
-func (t *basicThrottle) fail(src, name string) {
-	t.src.allow(src)
-	t.usr.allow(basicNameKey(name))
+func (t *authThrottle) fail(src, name string) {
+	t.src.add(src)
+	t.pair.add(pairKey(src, name))
 }
 
-// basicLimiter is the server's, made on first use.
-func (s *server) basicLimiter() *basicThrottle {
-	s.basicOnce.Do(func() { s.basic = newBasicThrottle(time.Now) })
+// throttle is the server's, made on first use.
+func (s *server) throttle() *authThrottle {
+	s.basicOnce.Do(func() { s.basic = newAuthThrottle(time.Now) })
 	return s.basic
+}
+
+// refuseThrottled writes the 429 a throttled source gets.
+func refuseThrottled(w http.ResponseWriter) {
+	w.Header().Set("Retry-After", "60")
+	http.Error(w, "too many failed attempts", http.StatusTooManyRequests)
 }
 
 // basicLogin checks the Basic credentials of a request. refused means the
@@ -66,11 +137,10 @@ func (s *server) basicLogin(w http.ResponseWriter, r *http.Request) (name string
 	if !has {
 		return "", false, false
 	}
-	t := s.basicLimiter()
-	src := clientSource(r, nil)
+	t := s.throttle()
+	src := clientSource(r, s.proxiesFor("webdav"))
 	if t.blocked(src, name) {
-		w.Header().Set("Retry-After", "60")
-		http.Error(w, "too many failed attempts", http.StatusTooManyRequests)
+		refuseThrottled(w)
 		return name, false, true
 	}
 	if s.matches(name, password) {
@@ -78,4 +148,52 @@ func (s *server) basicLogin(w http.ResponseWriter, r *http.Request) (name string
 	}
 	t.fail(src, name)
 	return name, false, false
+}
+
+// proxiesFor is the trusted_proxies of the protocol's serve block.
+func (s *server) proxiesFor(protocol string) []netip.Prefix {
+	if b := s.cfg.serveBlockFor(protocol); b != nil {
+		return b.proxies
+	}
+	return nil
+}
+
+// refusalTimes keeps, per source of people, how long refusing a known name
+// takes, so that an unknown name can spend the same: how long a refusal takes
+// must not say whether the name exists, nor which source it would have gone to.
+type refusalTimes struct {
+	mu  sync.Mutex
+	avg map[string]time.Duration
+}
+
+// refusalUnseeded is what a source nobody has been refused by yet is assumed to
+// take: a bind over a network or a slow hash, not the nothing of a map lookup.
+const refusalUnseeded = 20 * time.Millisecond
+
+func (t *refusalTimes) learn(where string, d time.Duration) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.avg == nil {
+		t.avg = map[string]time.Duration{}
+	}
+	if old, ok := t.avg[where]; ok {
+		d = (old*7 + d) / 8
+	}
+	t.avg[where] = d
+}
+
+func (t *refusalTimes) known(where string) bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	_, ok := t.avg[where]
+	return ok
+}
+
+func (t *refusalTimes) of(where string) time.Duration {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if d, ok := t.avg[where]; ok {
+		return d
+	}
+	return refusalUnseeded
 }

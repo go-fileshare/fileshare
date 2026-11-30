@@ -113,6 +113,42 @@ share "open" { image = %q }
 // trust_all is the other shape: the provider IS the directory, and it is
 // spelled out because it is the difference between "these people" and
 // "everybody that provider has".
+// An ID token is a login's proof for the client that asked, not a credential
+// for this server: the WebDAV bearer refuses one that carries a login's claims,
+// and keeps taking a plain access token.
+func TestTheWebDAVBearerRefusesAnIDToken(t *testing.T) {
+	p := newIDP(t)
+	dir := t.TempDir()
+	open := image(t, dir, "open.img", map[string]string{"/b.txt": "b"})
+	body := people(t, dir) + fmt.Sprintf(`
+oidc {
+  issuer      = %q
+  audience    = "fileshare"
+  local_names = true
+}
+
+share "open" { image = %q }
+`, p.URL, hclPath(open)) + serveBlocks()
+	r := start(t, body)
+	claims := func(extra map[string]any) map[string]any {
+		m := map[string]any{"iss": p.URL, "sub": "u-1", "aud": "fileshare",
+			"exp": time.Now().Add(time.Hour).Unix(), "preferred_username": "alice"}
+		for k, v := range extra {
+			m[k] = v
+		}
+		return m
+	}
+	// Signed by the in-process signer, so that the test runs without pyjwt.
+	if got, err := webdavGetToken(r, p.joseSign(t, claims(nil)), "/open/b.txt"); err != nil || string(got) != "b" {
+		t.Fatalf("control, an access token: %v (%q)", err, got)
+	}
+	for _, claim := range []string{"nonce", "at_hash", "c_hash"} {
+		if got, err := webdavGetToken(r, p.joseSign(t, claims(map[string]any{claim: "x"})), "/open/b.txt"); err == nil {
+			t.Errorf("a token carrying %q was taken for an access token: %q", claim, got)
+		}
+	}
+}
+
 func TestTrustAllAcceptsAnybodyTheProviderVouchesFor(t *testing.T) {
 	needUsers(t)
 	p := newIDP(t)

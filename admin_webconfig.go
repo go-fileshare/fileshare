@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net"
 	"slices"
+	"strings"
 )
 
 // The admin API over HTTPS, for the UIs (docs/ui.md):
@@ -45,6 +46,20 @@ type adminWebIssuer struct {
 	GroupsClaim string   `hcl:"groups_claim,optional"`
 	Subjects    []string `hcl:"subjects,optional"`
 	Groups      []string `hcl:"groups,optional"`
+	// AccessTokenTyp is the "typ" header of the access tokens this issuer
+	// signs: "at+jwt" (RFC 9068, the default) or "JWT" for a provider that
+	// types its access tokens "JWT" (Keycloak, Microsoft Entra). Either way a
+	// token that looks like an ID token is refused (see idTokenSign).
+	AccessTokenTyp string `hcl:"access_token_typ,optional"`
+}
+
+// typ is the header type the issuer's verifier asks for: "at+jwt", or empty,
+// which the library reads as "JWT" or "at+jwt".
+func (i adminWebIssuer) typ() string {
+	if strings.EqualFold(i.AccessTokenTyp, "JWT") {
+		return ""
+	}
+	return "at+jwt"
 }
 
 // check refuses what could not work or would let in more than it says.
@@ -67,6 +82,9 @@ func (w *adminWebBlock) check(haveTLS bool) error {
 		seen = append(seen, i.Issuer)
 		if i.Audience == "" {
 			return fmt.Errorf("web: issuer %q has no audience: a token minted for another service would be accepted here", i.Issuer)
+		}
+		if i.AccessTokenTyp != "" && i.AccessTokenTyp != "at+jwt" && i.AccessTokenTyp != "JWT" {
+			return fmt.Errorf("web: issuer %q: access_token_typ = %q must be \"at+jwt\" or \"JWT\"", i.Issuer, i.AccessTokenTyp)
 		}
 		if len(i.Subjects) == 0 && len(i.Groups) == 0 {
 			return fmt.Errorf("web: issuer %q names no subject and no group: nobody it vouches for could call", i.Issuer)

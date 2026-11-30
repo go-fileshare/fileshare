@@ -7,7 +7,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"net"
 	"net/netip"
 	"os"
 	"reflect"
@@ -91,9 +90,8 @@ func TestIsolatedChildRefusesAWrongServeBlock(t *testing.T) {
 	}
 }
 
-// A protocol that serves no share gets no child: without --share-only a child
-// keeps EVERY share.
-func TestIsolatedParentRefusesAProtocolWithNoShares(t *testing.T) {
+// With no protocol serving a share there is nothing to run.
+func TestIsolatedParentRefusesWhenNothingServesAShare(t *testing.T) {
 	cfg := &config{
 		Shares: []shareBlock{{Name: "only-nfs", Protocols: []string{"nfs"}}},
 		Serves: []serveBlock{{Protocol: "webdav", Addr: "127.0.0.1:0"}},
@@ -106,18 +104,97 @@ func TestIsolatedParentRefusesAProtocolWithNoShares(t *testing.T) {
 	childExe = func() (string, error) { return "/nonexistent/never-run", nil }
 	t.Cleanup(func() { childExe = os.Executable })
 	err = runIsolated(context.Background(), cfg, out, nil)
-	if err == nil || !strings.Contains(err.Error(), "no share") {
-		t.Fatalf("want a refusal naming the missing shares, got %v", err)
+	if err == nil || !strings.Contains(err.Error(), "nothing to run") {
+		t.Fatalf("want a refusal, got %v", err)
 	}
 }
 
-func TestUnlessClosed(t *testing.T) {
-	boom := errors.New("boom")
-	if unlessClosed(nil) != nil || unlessClosed(net.ErrClosed) != nil || unlessClosed(fmt.Errorf("serve: %w", net.ErrClosed)) != nil {
-		t.Error("a listener closed on purpose is a clean exit")
+// A protocol with no share gets no process and is said to; the others run.
+func TestIsolatedParentSkipsAProtocolWithNoShares(t *testing.T) {
+	cfg := &config{
+		Shares: []shareBlock{{Name: "only-nfs", Protocols: []string{"nfs"}}},
+		Serves: []serveBlock{{Protocol: "webdav", Addr: "127.0.0.1:0"}, {Protocol: "nfs", Addr: "127.0.0.1:0"}},
 	}
-	if got := unlessClosed(boom); got != boom {
-		t.Errorf("a real failure was swallowed: %v", got)
+	out, err := os.CreateTemp(t.TempDir(), "out")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer out.Close()
+	childExe = func() (string, error) { return "/nonexistent/never-run", nil }
+	t.Cleanup(func() { childExe = os.Executable })
+	err = runIsolated(context.Background(), cfg, out, nil)
+	if err == nil || !strings.HasPrefix(err.Error(), "nfs:") {
+		t.Fatalf("the nfs child (which has shares) should have been tried and failed to start, got %v", err)
+	}
+	said, _ := os.ReadFile(out.Name())
+	if !strings.Contains(string(said), "webdav") || !strings.Contains(string(said), "NOTHING") {
+		t.Errorf("the skipped protocol was not announced: %q", said)
+	}
+}
+
+// An ssf block is refused with --isolate, in the parent and in a child: one
+// stream has one consumer.
+func TestIsolateRefusesSSF(t *testing.T) {
+	cfg := &config{SSF: &ssfBlock{}, Shares: []shareBlock{{Name: "t"}}, Serves: []serveBlock{{Protocol: "webdav", Addr: "127.0.0.1:0"}}}
+	if err := runIsolated(context.Background(), cfg, os.Stdout, nil); err == nil || !strings.Contains(err.Error(), "ssf") {
+		t.Errorf("the parent: %v", err)
+	}
+}
+
+// The exec'd child keeps what the PARENT's serve block says, on the path the
+// command really takes: the configuration it is about to serve is asserted
+// through the seam, one case per protocol.
+func TestServeOneServesTheParentsBlock(t *testing.T) {
+	dir := t.TempDir()
+	p := newPKI(t, dir)
+	for _, tc := range []struct {
+		name, block string
+		check       func(t *testing.T, b serveBlock)
+	}{
+		{"webdav", `tls = true`, func(t *testing.T, b serveBlock) {
+			if !b.TLS {
+				t.Error("tls = true was dropped")
+			}
+		}},
+		{"nfs", fmt.Sprintf("tls = true\n  client_ca_file = %q", hclPath(p.caFile)), func(t *testing.T, b serveBlock) {
+			if !b.TLS || b.ClientCAFile == "" {
+				t.Errorf("nfs tls or client CA dropped: %+v", b)
+			}
+		}},
+		{"smb", "require_signing = true\n  require_encryption = true", func(t *testing.T, b serveBlock) {
+			if b.RequireSigning == nil || !*b.RequireSigning || b.RequireEncryption == nil || !*b.RequireEncryption {
+				t.Errorf("smb signing/encryption dropped: %+v", b)
+			}
+		}},
+		{"s3", `trusted_proxies = ["127.0.0.1"]`, func(t *testing.T, b serveBlock) {
+			if len(b.proxies) != 1 {
+				t.Errorf("s3 trusted_proxies dropped: the throttle would count the proxy as the client: %+v", b)
+			}
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tlsBlock := ""
+			if strings.Contains(tc.block, "tls = true") {
+				tlsBlock = fmt.Sprintf("tls {\n  cert_file = %q\n  key_file = %q\n}\n", hclPath(p.certFile), hclPath(p.keyFile))
+			}
+			cfgPath := write(t, dir, tc.name+".hcl", fmt.Sprintf("share \"t\" {\n  directory = %q\n}\n%sserve %q {\n  addr = \"127.0.0.1:0\"\n  %s\n}\n",
+				hclPath(dir), tlsBlock, tc.name, tc.block))
+			var got *config
+			stop := errors.New("stop before serving")
+			childConfigured = func(c *config) error { got = c; return stop }
+			t.Cleanup(func() { childConfigured = func(*config) error { return nil } })
+			root := newRootCmd()
+			root.SetArgs([]string{"--config", cfgPath, "serve-one", "--protocol", tc.name, "--addr", "127.0.0.1:1", "--serve-index", "0", "--share-only", "t"})
+			root.SetOut(io.Discard)
+			root.SetErr(io.Discard)
+			if err := root.Execute(); !errors.Is(err, stop) {
+				t.Fatalf("serve-one: %v", err)
+			}
+			if got == nil || len(got.Serves) != 1 || got.Serves[0].Addr != "127.0.0.1:1" {
+				t.Fatalf("the child's serve blocks: %+v", got)
+			}
+			tc.check(t, got.Serves[0])
+		})
 	}
 }
 

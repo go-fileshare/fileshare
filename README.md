@@ -1114,6 +1114,15 @@ process is never told about. A `serve` block that would end up carrying nothing
 is refused too, before any image is opened, naming the shares that were kept
 from it and why.
 
+Each child runs as the server does, over the listener the parent bound: its own
+TLS generation and panic recovery, the directory read again on `reload` and
+SIGHUP, and the CRL and KRL refresh. A protocol that no share is served over
+gets no process: it is announced as `NOTHING` and skipped, and the others run;
+the server stops only when no protocol serves anything. An `ssf` block is
+refused with `--isolate`: a shared-signals stream has one consumer, and a
+receiver in every process would split its events between them. Serve without
+`--isolate` to use one.
+
 ## A device, not only an image
 
 ```hcl
@@ -1394,6 +1403,14 @@ reason, and every change made, goes to the audit output under
 `oidc=<issuer> <sub>`. There is no CORS: browsers reach it through the UIs'
 server, not directly. Requests are bounded to 1 MiB and every phase of a
 connection has a timeout.
+
+The token must be an access token: its header `typ` is `at+jwt` (RFC 9068), and
+a token that carries a login's claims (`nonce`, `at_hash`, `c_hash`) is an ID
+token and is refused whatever its `typ`. A provider that types its access
+tokens `JWT` (Keycloak, Microsoft Entra) is served by saying so on its issuer
+block, `access_token_typ = "JWT"` (the default is `"at+jwt"`); the ID-token
+refusal stays. The WebDAV bearer of an `oidc` block applies the same
+ID-token refusal.
 
 `--isolate` does not go with an `admin` block yet: there is no one process a
 change could be applied to.
@@ -1718,6 +1735,22 @@ warned about. Serve it with `tls = true`, or — when TLS is terminated in front
 of it, by a proxy — say so with `plaintext = true`. Loopback addresses, and a
 server with nobody to authenticate, are unaffected. `fileshare check` says, per
 protocol, what is encrypted and what is in the clear on purpose.
+
+**Guessing a password is slowed down, per source.** WebDAV Basic and S3
+signature checks count a source's own failures: 30 failed attempts from one
+address (an IPv6 address counts as its /64) in the window, or 10 for one
+(address, name) pair, are answered `429` with `Retry-After: 60` — S3 answers as
+the request failed. A correct password is never refused because of OTHER
+sources' failures, and a table that fills stops tracking new sources rather
+than refusing anybody. Behind a proxy every client is one address: name the
+proxies with `trusted_proxies = ["10.0.0.0/24"]` on the `webdav` or `s3` serve
+block, and only a request arriving from one is believed about its client (by
+the right-most `X-Forwarded-For` hop that is not itself a trusted proxy). A
+refusal takes as long as a check does for the same kind of source, so timing
+does not tell a name that exists from one that does not. SMB's NTLM check is
+done inside the SMB library and is **not** throttled here: do not expose it to
+networks you do not trust, or turn it off with `ntlm = false` and a `kerberos`
+block.
 
 **NFS over TLS proves the machine, not the person.** `client_ca_file` makes a
 client present a certificate from that authority — which host is mounting —

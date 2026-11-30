@@ -98,6 +98,9 @@ var childExe = os.Executable
 // The parent binds so that a privileged port works with children that are not
 // privileged -- and so that a child that dies cannot take the port with it.
 func runIsolated(ctx context.Context, cfg *config, out *os.File, files []string) error {
+	if cfg.SSF != nil {
+		return errors.New(errIsolateSSF)
+	}
 	exe, err := childExe()
 	if err != nil {
 		return fmt.Errorf("finding this program: %w", err)
@@ -125,6 +128,14 @@ func runIsolated(ctx context.Context, cfg *config, out *os.File, files []string)
 			stopAll()
 			return fmt.Errorf("smb: transport = \"quic\" binds UDP itself and is not served in an isolated child yet")
 		}
+		names := sharesForChild(cfg, p)
+		if len(names) == 0 {
+			// Fail closed for THIS protocol only: without --share-only a child
+			// would keep every share, so none is started, and the others
+			// serve -- as they do without --isolate, which says so.
+			fmt.Fprintf(out, "%-6s on %s — NOTHING: no share is served over this protocol, no process started\n", b.Protocol, b.Addr)
+			continue
+		}
 		ln, err := net.Listen("tcp", b.Addr)
 		if err != nil {
 			stopAll()
@@ -138,13 +149,6 @@ func runIsolated(ctx context.Context, cfg *config, out *os.File, files []string)
 		// block at this index whole: TLS, client CAs, NTLM, signing, STS
 		// and every other security field survive the exec.
 		args = append(args, "--serve-index", strconv.Itoa(i))
-		names := sharesForChild(cfg, p)
-		if len(names) == 0 {
-			// Fail closed: no --share-only would mean every share.
-			stopAll()
-			ln.Close()
-			return fmt.Errorf("%s: no share is served over this protocol, refusing to start a child that would keep all of them", b.Protocol)
-		}
 		args = append(args, "--share-only", strings.Join(names, ","))
 		cmd := exec.Command(exe, args...)
 		cmd.Stdout, cmd.Stderr = out, os.Stderr
@@ -159,6 +163,10 @@ func runIsolated(ctx context.Context, cfg *config, out *os.File, files []string)
 		fmt.Fprintf(out, "%-6s on %s — process %d, serving %s\n",
 			b.Protocol, ln.Addr(), cmd.Process.Pid, list(sharesForChild(cfg, p)))
 		children = append(children, child{p, cmd, ln})
+	}
+
+	if len(children) == 0 {
+		return errors.New("no protocol serves a share: nothing to run")
 	}
 
 	// One child's death stops the lot: a file server reachable over two of the
@@ -204,14 +212,17 @@ func childServeBlocks(serves []serveBlock, protocolName, addr string, index int)
 	return []serveBlock{b}, nil
 }
 
-// unlessClosed is what a child's serve returns when its listener was closed on
-// purpose (the parent stopped it): that is a clean exit, anything else is not.
-func unlessClosed(err error) error {
-	if err != nil && !errors.Is(err, net.ErrClosed) {
-		return err
-	}
-	return nil
-}
+// errIsolateSSF is why --isolate refuses a configuration with an ssf block: the
+// receiver polls ONE stream, acknowledging what it takes, so a receiver in every
+// process would split the events between them and most processes would never
+// hear that a session was revoked. Serving without --isolate keeps the receiver
+// in the one process that serves.
+const errIsolateSSF = "ssf: the shared-signals receiver is not run with --isolate (a stream has one consumer, and every process would take events from the others); serve without --isolate"
+
+// childConfigured sees the configuration a child is about to serve, before it
+// opens anything: a test seam, so that what the exec'd process really serves
+// can be asserted without a protocol client.
+var childConfigured = func(*config) error { return nil }
 
 // newServeOneCmd is what a child runs. It is hidden because a person does not
 // type it: the parent does.
@@ -262,6 +273,12 @@ func newServeOneCmd(o *options) *cobra.Command {
 			if len(cfg.Shares) == 0 {
 				return fmt.Errorf("%s was given no shares to serve", protocolName)
 			}
+			if cfg.SSF != nil {
+				return errors.New(errIsolateSSF)
+			}
+			if err := childConfigured(cfg); err != nil {
+				return err
+			}
 			srv, err := open(cfg, cmd.OutOrStdout())
 			if err != nil {
 				return err
@@ -274,9 +291,11 @@ func newServeOneCmd(o *options) *cobra.Command {
 			}
 			ctx, stop := notifyContext(context.Background())
 			defer stop()
-			go func() { <-ctx.Done(); ln.Close() }()
-			// The same TLS wrapping the parent's generation gives a listener.
-			return unlessClosed(p.serve(srv, p, srv.tlsListener(protocolName, ln)))
+			// The child runs as the parent does, over the listener the parent
+			// bound: the same generation (TLS wrapping, panic recovery), directory
+			// reload, and CRL/KRL refresh -- not a bare protocol serve.
+			srv.inherited = []net.Listener{ln}
+			return srv.run(ctx, cfg)
 		},
 	}
 	cmd.Flags().StringVar(&protocolName, "protocol", "", "the protocol to serve")

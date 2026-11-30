@@ -54,8 +54,10 @@ func openWebIssuers(b *adminWebBlock) ([]webIssuer, error) {
 			JWKSURL: i.JWKSURL, GroupsClaim: i.GroupsClaim,
 			// An access token (RFC 9068), never an ID token: an ID token is
 			// proof of a login for the client that asked for it, not a
-			// credential to present to an API.
-			Type: "at+jwt"})
+			// credential to present to an API. "at+jwt" unless the issuer
+			// says its access tokens are typed "JWT"; an ID token is refused
+			// either way (idTokenSign).
+			Type: i.typ()})
 		cancel()
 		if err != nil {
 			return nil, fmt.Errorf("web: issuer %s: %w", i.Issuer, err)
@@ -116,6 +118,9 @@ func (g *webGate) authorize(ctx context.Context, procedure string) (context.Cont
 	tok, err := w.v.Verify(ctx, raw)
 	if err != nil {
 		return refuse(connect.CodeUnauthenticated, fmt.Sprintf("a token from %s: %v", w.Issuer, err))
+	}
+	if sign := idTokenSign(tok); sign != "" {
+		return refuse(connect.CodeUnauthenticated, fmt.Sprintf("a token from %s that is an ID token (%s), not an access token", w.Issuer, sign))
 	}
 	if !slices.Contains(w.Subjects, tok.Subject()) && !slices.ContainsFunc(tok.Groups(), func(g string) bool { return slices.Contains(w.Groups, g) }) {
 		return refuse(connect.CodePermissionDenied, fmt.Sprintf("%s %s is not an administrator here", w.Issuer, tok.Subject()))

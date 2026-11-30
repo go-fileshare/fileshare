@@ -147,6 +147,59 @@ func TestAdminOverHTTPSKeepsTheServicesCodesAndAudit(t *testing.T) {
 	}
 }
 
+// A provider that types its access tokens "JWT" (Keycloak, Entra) is served
+// by an explicit access_token_typ, and an ID token is still refused.
+func TestAdminOverHTTPSAcceptsJWTTypedAccessTokensOnOptIn(t *testing.T) {
+	dir := t.TempDir()
+	p := newPKI(t, dir)
+	a := newIDP(t)
+	extra := fmt.Sprintf("tls {\n  cert_file = %q\n  key_file  = %q\n}\n", hclPath(p.certFile), hclPath(p.keyFile))
+	web := fmt.Sprintf(`  web {
+    listen = "127.0.0.1:0"
+    issuer %q {
+      audience         = "fileshare-a"
+      subjects         = ["alice-sub"]
+      access_token_typ = "JWT"
+    }
+  }
+`, a.URL)
+	m := startManagedAdmin(t, dir, extra, web)
+	re := regexp.MustCompile(`https://(127\.0\.0\.1:\d+) — the admin API, for OIDC tokens`)
+	addr := ""
+	for deadline := time.Now().Add(5 * time.Second); addr == ""; time.Sleep(10 * time.Millisecond) {
+		if got := re.FindStringSubmatch(m.out.String()); got != nil {
+			addr = got[1]
+		} else if time.Now().After(deadline) {
+			t.Fatalf("no HTTPS admin listener announced:\n%s", m.out)
+		}
+	}
+	c := adminHTTPS(addr, p)
+	claims := func(extra map[string]any) map[string]any {
+		m := map[string]any{"iss": a.URL, "aud": "fileshare-a", "sub": "alice-sub",
+			"iat": time.Now().Unix(), "exp": time.Now().Add(time.Hour).Unix()}
+		for k, v := range extra {
+			m[k] = v
+		}
+		return m
+	}
+	for _, tc := range []struct {
+		name  string
+		token string
+		want  connect.Code // 0: answered
+	}{
+		{"an access token typed JWT", a.joseSign(t, claims(nil)), 0},
+		{"an access token typed at+jwt", a.joseSignAccess(t, claims(nil)), 0},
+		{"an ID token with a nonce", a.joseSign(t, claims(map[string]any{"nonce": "n-0S6"})), connect.CodeUnauthenticated},
+		{"an ID token with an at_hash", a.joseSign(t, claims(map[string]any{"at_hash": "77QmUPtjPfzWtF2AnpK9RQ"})), connect.CodeUnauthenticated},
+		{"an ID token with a c_hash", a.joseSign(t, claims(map[string]any{"c_hash": "LDktKdoQak3Pk0cnXxCltA"})), connect.CodeUnauthenticated},
+	} {
+		_, err := c.ListShares(bearerCtx(tc.token), &adminv1.ListSharesRequest{})
+		if got := connect.CodeOf(err); (tc.want == 0 && err != nil) || (tc.want != 0 && got != tc.want) {
+			t.Errorf("%s: %v, want code %v", tc.name, err, tc.want)
+		}
+	}
+}
+
 func TestAdminWebConfigRefusals(t *testing.T) {
 	ok := adminWebIssuer{Issuer: "https://i", Audience: "a", Subjects: []string{"s"}}
 	for _, tc := range []struct {
@@ -160,6 +213,7 @@ func TestAdminWebConfigRefusals(t *testing.T) {
 		{"no issuer", adminWebBlock{Listen: ":8443"}, true, "no issuer block"},
 		{"twice", adminWebBlock{Listen: ":8443", Issuers: []adminWebIssuer{ok, ok}}, true, "given twice"},
 		{"no audience", adminWebBlock{Listen: ":8443", Issuers: []adminWebIssuer{{Issuer: "https://i", Subjects: []string{"s"}}}}, true, "no audience"},
+		{"a typ that is neither", adminWebBlock{Listen: ":8443", Issuers: []adminWebIssuer{{Issuer: "https://i", Audience: "a", Subjects: []string{"s"}, AccessTokenTyp: "id+jwt"}}}, true, "access_token_typ"},
 		{"nobody", adminWebBlock{Listen: ":8443", Issuers: []adminWebIssuer{{Issuer: "https://i", Audience: "a"}}}, true, "names no subject and no group"},
 	} {
 		if err := tc.w.check(tc.tls); err == nil || !strings.Contains(err.Error(), tc.want) {

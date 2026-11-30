@@ -148,9 +148,7 @@ func (w *sigWatch) Write(b []byte) (int, error) {
 func (w *sigWatch) Unwrap() http.ResponseWriter { return w.ResponseWriter }
 
 func (w *sigWatch) badSignature() bool {
-	if w.status != http.StatusForbidden {
-		return false
-	}
+	// head is only ever filled on a 403 (Write), so an empty one is any other answer.
 	body := string(w.head)
 	return strings.Contains(body, "SignatureDoesNotMatch") || strings.Contains(body, "InvalidAccessKeyId")
 }

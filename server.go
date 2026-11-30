@@ -4,6 +4,8 @@ package main
 
 import (
 	"context"
+	"crypto/sha256"
+	"crypto/subtle"
 	"crypto/tls"
 	"errors"
 	"fmt"
@@ -76,8 +78,11 @@ type server struct {
 	sts        *stsStore
 
 	// basic counts failed HTTP Basic logins (basic_throttle.go).
-	basicOnce sync.Once
-	basic     *basicThrottle
+	// refusalNanos is the moving average of a known name's refusal, which an
+	// unknown name spends (dummyVerify).
+	refusalNanos atomic.Int64
+	basicOnce    sync.Once
+	basic        *basicThrottle
 
 	// hostKeyFile is the SFTP identity, when the configuration named one, and
 	// trustedCAFile the authorities whose certificates are accepted.
@@ -761,23 +766,43 @@ func (s *server) ntKey(user string) ([]byte, bool) {
 func (s *server) matches(user, password string) bool {
 	id, ok := s.person(user)
 	if !ok {
-		// An unknown name does the same work as a known one -- a bind or a
-		// hash comparison, against somebody who is in the directory -- and
-		// the answer is thrown away: how long a refusal takes must not say
-		// whether the name exists.
+		// An unknown name costs what a refused known one costs: how long a
+		// refusal takes must not say whether the name exists.
 		s.dummyVerify(password)
 		return false
 	}
-	return id.Verify(password) == nil
+	start := time.Now()
+	err := id.Verify(password)
+	if err != nil {
+		s.learnRefusal(time.Since(start))
+	}
+	return err == nil
 }
 
-// dummyVerify checks a password against whoever the directories know first and
-// ignores the answer. It is what an unknown name costs, so that it costs what a
-// known one does.
-func (s *server) dummyVerify(password string) {
-	for _, id := range s.people() {
-		_ = id.Verify(password)
+// dummySleep is how an unknown name spends the time a bind would have taken;
+// a variable so a test can see it.
+var dummySleep = time.Sleep
+
+// learnRefusal keeps a moving average of what refusing a known name took.
+func (s *server) learnRefusal(d time.Duration) {
+	old := s.refusalNanos.Load()
+	if old == 0 {
+		s.refusalNanos.Store(int64(d))
 		return
+	}
+	s.refusalNanos.Store((old*7 + int64(d)) / 8)
+}
+
+// dummyVerify is what an unknown name costs: a constant-time comparison against
+// a fixed value, then the time a known name's refusal has been taking. It never
+// touches a real account: a bind with a wrong password counts toward that
+// user's lockout in the directory and is logged against them, so spraying
+// unknown names must not make any.
+func (s *server) dummyVerify(password string) {
+	got, want := sha256.Sum256([]byte(password)), sha256.Sum256([]byte("fileshare dummy credential"))
+	subtle.ConstantTimeCompare(got[:], want[:])
+	if d := time.Duration(s.refusalNanos.Load()); d > 0 {
+		dummySleep(d)
 	}
 }
 

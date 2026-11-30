@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"net/http"
 	"testing"
+	"time"
 
 	"github.com/go-authn/directory"
 )
@@ -63,15 +64,21 @@ serve "webdav" { addr = "127.0.0.1:0" }
 	}
 }
 
-// An unknown name costs a check against somebody who exists, so that how long
-// a refusal takes does not say whether a name exists.
-func TestUnknownUserDoesTheSameWork(t *testing.T) {
+// An unknown name spends what a refused known name took, so that how long a
+// refusal takes does not say whether a name exists -- and it never asks a real
+// account's verifier (a failed bind counts toward that user's lockout).
+func TestUnknownUserDoesTheSameWorkWithoutTouchingAnAccount(t *testing.T) {
 	var calls int
 	known := directory.NewIdentity("eli", directory.WithVerifier(func(string) error {
 		calls++
+		time.Sleep(2 * time.Millisecond)
 		return directory.ErrWrongPassword
 	}))
 	s := &server{who: map[string]*directory.Identity{"eli": known}}
+	var slept []time.Duration
+	dummySleep = func(d time.Duration) { slept = append(slept, d) }
+	t.Cleanup(func() { dummySleep = time.Sleep })
+
 	if s.matches("eli", "x") {
 		t.Fatal("a wrong password matched")
 	}
@@ -81,7 +88,10 @@ func TestUnknownUserDoesTheSameWork(t *testing.T) {
 	if s.matches("nobody", "x") {
 		t.Fatal("an unknown name matched")
 	}
-	if calls != 2 {
-		t.Errorf("an unknown name did not run the dummy check (%d checks in all, want 2)", calls)
+	if calls != 1 {
+		t.Errorf("an unknown name asked a real identity's verifier (%d calls in all, want 1)", calls)
+	}
+	if len(slept) != 1 || slept[0] < time.Millisecond {
+		t.Errorf("an unknown name did not spend the known refusal's time: %v", slept)
 	}
 }

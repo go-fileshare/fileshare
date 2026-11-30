@@ -188,6 +188,16 @@ func (c *trackedConn) Close() error {
 	return err
 }
 
+// tlsListener serves a protocol over TLS when its serve block says so: HTTP
+// protocols over a TLS listener, NFS and QUIC not (they start TLS themselves).
+// The --isolate child calls it too, so that it serves what the parent would.
+func (s *server) tlsListener(proto string, l net.Listener) net.Listener {
+	if c := s.tlsConfigs[proto]; c != nil && proto != "nfs" && !s.quicProtos[proto] {
+		return tls.NewListener(l, c)
+	}
+	return l
+}
+
 // generation is the protocol servers running now.
 type generation struct {
 	n       uint64
@@ -209,10 +219,7 @@ func (s *server) startGeneration(n uint64, feeds []*feed, failures chan<- error)
 		// wrapped here, over the generation's listener, so that closing the
 		// generation still closes every connection under the TLS. NFS starts
 		// TLS inside its own protocol (RFC 9289), so it is not wrapped.
-		var ln net.Listener = l
-		if c := s.tlsConfigs[f.proto]; c != nil && f.proto != "nfs" && !s.quicProtos[f.proto] {
-			ln = tls.NewListener(l, c)
-		}
+		ln := s.tlsListener(f.proto, l)
 		g.wg.Add(1)
 		go func() {
 			defer g.wg.Done()

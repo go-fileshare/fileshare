@@ -74,7 +74,7 @@ func adminToken(t *testing.T, p *idp, aud, sub string, extra map[string]any) str
 	for k, v := range extra {
 		claims[k] = v
 	}
-	return p.joseSign(t, claims)
+	return p.joseSignAccess(t, claims)
 }
 
 func TestAdminOverHTTPSAnswersOnlyAdministrators(t *testing.T) {
@@ -83,7 +83,7 @@ func TestAdminOverHTTPSAnswersOnlyAdministrators(t *testing.T) {
 	other := newIDP(t)
 	forged := adminToken(t, a, "fileshare-a", "alice-sub", nil)
 	// A token naming issuer a but signed by b's key.
-	forgedBy := b.joseSign(t, map[string]any{"iss": a.URL, "aud": "fileshare-a", "sub": "alice-sub",
+	forgedBy := b.joseSignAccess(t, map[string]any{"iss": a.URL, "aud": "fileshare-a", "sub": "alice-sub",
 		"iat": time.Now().Unix(), "exp": time.Now().Add(time.Hour).Unix()})
 	for _, tc := range []struct {
 		name  string
@@ -93,7 +93,9 @@ func TestAdminOverHTTPSAnswersOnlyAdministrators(t *testing.T) {
 		{"no token", "", connect.CodeUnauthenticated},
 		{"a listed subject", forged, 0},
 		{"another audience", adminToken(t, a, "another-service", "alice-sub", nil), connect.CodeUnauthenticated},
-		{"an expired token", a.joseSign(t, map[string]any{"iss": a.URL, "aud": "fileshare-a", "sub": "alice-sub",
+		{"an ID token (typ JWT), otherwise valid and listed", a.joseSign(t, map[string]any{"iss": a.URL, "aud": "fileshare-a", "sub": "alice-sub",
+			"iat": time.Now().Unix(), "exp": time.Now().Add(time.Hour).Unix()}), connect.CodeUnauthenticated},
+		{"an expired token", a.joseSignAccess(t, map[string]any{"iss": a.URL, "aud": "fileshare-a", "sub": "alice-sub",
 			"iat": time.Now().Add(-2 * time.Hour).Unix(), "exp": time.Now().Add(-time.Hour).Unix()}), connect.CodeUnauthenticated},
 		{"a subject not listed", adminToken(t, a, "fileshare-a", "mallory", nil), connect.CodePermissionDenied},
 		{"a listed group, other issuer", adminToken(t, b, "fileshare-a.partner", "bob-sub", map[string]any{"groups": []string{"x", "fileshare-admins"}}), 0},

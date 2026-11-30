@@ -51,7 +51,11 @@ func openWebIssuers(b *adminWebBlock) ([]webIssuer, error) {
 	for _, i := range b.Issuers {
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		v, err := oidc.New(ctx, oidc.Config{Issuer: i.Issuer, Audience: i.Audience,
-			JWKSURL: i.JWKSURL, GroupsClaim: i.GroupsClaim})
+			JWKSURL: i.JWKSURL, GroupsClaim: i.GroupsClaim,
+			// An access token (RFC 9068), never an ID token: an ID token is
+			// proof of a login for the client that asked for it, not a
+			// credential to present to an API.
+			Type: "at+jwt"})
 		cancel()
 		if err != nil {
 			return nil, fmt.Errorf("web: issuer %s: %w", i.Issuer, err)

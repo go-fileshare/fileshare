@@ -75,6 +75,10 @@ type server struct {
 	oidcAccess *oidc.Verifier
 	sts        *stsStore
 
+	// basic counts failed HTTP Basic logins (basic_throttle.go).
+	basicOnce sync.Once
+	basic     *basicThrottle
+
 	// hostKeyFile is the SFTP identity, when the configuration named one, and
 	// trustedCAFile the authorities whose certificates are accepted.
 	hostKeyFile   string
@@ -756,7 +760,25 @@ func (s *server) ntKey(user string) ([]byte, bool) {
 // -- or a directory that will bind -- can answer.
 func (s *server) matches(user, password string) bool {
 	id, ok := s.person(user)
-	return ok && id.Verify(password) == nil
+	if !ok {
+		// An unknown name does the same work as a known one -- a bind or a
+		// hash comparison, against somebody who is in the directory -- and
+		// the answer is thrown away: how long a refusal takes must not say
+		// whether the name exists.
+		s.dummyVerify(password)
+		return false
+	}
+	return id.Verify(password) == nil
+}
+
+// dummyVerify checks a password against whoever the directories know first and
+// ignores the answer. It is what an unknown name costs, so that it costs what a
+// known one does.
+func (s *server) dummyVerify(password string) {
+	for _, id := range s.people() {
+		_ = id.Verify(password)
+		return
+	}
 }
 
 // keysFor is what SFTP asks. The lines a directory holds are parsed here,

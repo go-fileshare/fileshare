@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 
@@ -133,9 +134,18 @@ func runIsolated(ctx context.Context, cfg *config, out *os.File, files []string)
 		for _, f := range files {
 			args = append(args, "--config", f)
 		}
-		if names := sharesForChild(cfg, p); len(names) > 0 {
-			args = append(args, "--share-only", strings.Join(names, ","))
+		// The child re-reads the same files and keeps the validated serve
+		// block at this index whole: TLS, client CAs, NTLM, signing, STS
+		// and every other security field survive the exec.
+		args = append(args, "--serve-index", strconv.Itoa(i))
+		names := sharesForChild(cfg, p)
+		if len(names) == 0 {
+			// Fail closed: no --share-only would mean every share.
+			stopAll()
+			ln.Close()
+			return fmt.Errorf("%s: no share is served over this protocol, refusing to start a child that would keep all of them", b.Protocol)
 		}
+		args = append(args, "--share-only", strings.Join(names, ","))
 		cmd := exec.Command(exe, args...)
 		cmd.Stdout, cmd.Stderr = out, os.Stderr
 		if err := passListener(cmd, ln); err != nil {
@@ -179,6 +189,21 @@ func runIsolated(ctx context.Context, cfg *config, out *os.File, files []string)
 	}
 }
 
+// childServeBlocks picks the parent's serve block for a child and returns it
+// alone, with only its address replaced. It never rebuilds a block: a field the
+// child did not copy would be a security setting silently dropped.
+func childServeBlocks(serves []serveBlock, protocolName, addr string, index int) ([]serveBlock, error) {
+	if index < 0 {
+		index = slices.IndexFunc(serves, func(b serveBlock) bool { return b.Protocol == protocolName })
+	}
+	if index < 0 || index >= len(serves) || serves[index].Protocol != protocolName {
+		return nil, fmt.Errorf("the configuration has no %q serve block to run", protocolName)
+	}
+	b := serves[index]
+	b.Addr = addr
+	return []serveBlock{b}, nil
+}
+
 // newServeOneCmd is what a child runs. It is hidden because a person does not
 // type it: the parent does.
 func newServeOneCmd(o *options) *cobra.Command {
@@ -186,6 +211,7 @@ func newServeOneCmd(o *options) *cobra.Command {
 		protocolName string
 		addr         string
 		only         string
+		serveIndex   int
 	)
 	cmd := &cobra.Command{
 		Use:           "serve-one",
@@ -205,19 +231,25 @@ func newServeOneCmd(o *options) *cobra.Command {
 			}
 			// A child serves ONE protocol and knows only the shares it was
 			// given: everything else is dropped before an image is opened.
-			cfg.Serves = []serveBlock{{Protocol: protocolName, Addr: addr}}
+			// The block is the parent's, validated and whole: only the
+			// address changes, to the listener the parent bound.
+			cfg.Serves, err = childServeBlocks(cfg.Serves, protocolName, addr, serveIndex)
+			if err != nil {
+				return err
+			}
+			if !cmd.Flags().Changed("share-only") {
+				return fmt.Errorf("%s: --share-only is required (without it a child would keep every share)", protocolName)
+			}
 			// The parent refused both; a child must never bind them either.
 			cfg.Admin, cfg.Metrics = nil, nil
-			if only != "" {
-				keep := strings.Split(only, ",")
-				var kept []shareBlock
-				for _, b := range cfg.Shares {
-					if slices.Contains(keep, b.Name) {
-						kept = append(kept, b)
-					}
+			keep := strings.Split(only, ",")
+			var kept []shareBlock
+			for _, b := range cfg.Shares {
+				if slices.Contains(keep, b.Name) {
+					kept = append(kept, b)
 				}
-				cfg.Shares = kept
 			}
+			cfg.Shares = kept
 			if len(cfg.Shares) == 0 {
 				return fmt.Errorf("%s was given no shares to serve", protocolName)
 			}
@@ -234,7 +266,8 @@ func newServeOneCmd(o *options) *cobra.Command {
 			ctx, stop := notifyContext(context.Background())
 			defer stop()
 			go func() { <-ctx.Done(); ln.Close() }()
-			if err := p.serve(srv, p, ln); err != nil && !errors.Is(err, net.ErrClosed) {
+			// The same TLS wrapping the parent's generation gives a listener.
+			if err := p.serve(srv, p, srv.tlsListener(protocolName, ln)); err != nil && !errors.Is(err, net.ErrClosed) {
 				return err
 			}
 			return nil
@@ -242,6 +275,7 @@ func newServeOneCmd(o *options) *cobra.Command {
 	}
 	cmd.Flags().StringVar(&protocolName, "protocol", "", "the protocol to serve")
 	cmd.Flags().StringVar(&addr, "addr", "", "the address the parent bound")
+	cmd.Flags().IntVar(&serveIndex, "serve-index", -1, "index of the serve block this child serves (default: the first of the protocol)")
 	cmd.Flags().StringVar(&only, "share-only", "", "the shares this process may open (comma separated)")
 	return cmd
 }

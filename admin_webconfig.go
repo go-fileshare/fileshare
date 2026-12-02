@@ -51,6 +51,10 @@ type adminWebIssuer struct {
 	// types its access tokens "JWT" (Keycloak, Microsoft Entra). Either way a
 	// token that looks like an ID token is refused (see idTokenSign).
 	AccessTokenTyp string `hcl:"access_token_typ,optional"`
+	// ClientID is the OAuth client that logs people in: a token addressed to it
+	// as well as to this server is an ID token and is refused. It must differ
+	// from audience; empty, nothing is checked.
+	ClientID string `hcl:"client_id,optional"`
 }
 
 // typ is the header type the issuer's verifier asks for: "at+jwt", or empty,
@@ -85,6 +89,9 @@ func (w *adminWebBlock) check(haveTLS bool) error {
 		}
 		if i.AccessTokenTyp != "" && i.AccessTokenTyp != "at+jwt" && i.AccessTokenTyp != "JWT" {
 			return fmt.Errorf("web: issuer %q: access_token_typ = %q must be \"at+jwt\" or \"JWT\"", i.Issuer, i.AccessTokenTyp)
+		}
+		if i.ClientID != "" && i.ClientID == i.Audience {
+			return fmt.Errorf("web: issuer %q: client_id is the audience: the client that logs people in must differ from what this server is called, or every token would be refused", i.Issuer)
 		}
 		if len(i.Subjects) == 0 && len(i.Groups) == 0 {
 			return fmt.Errorf("web: issuer %q names no subject and no group: nobody it vouches for could call", i.Issuer)

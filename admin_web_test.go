@@ -160,6 +160,7 @@ func TestAdminOverHTTPSAcceptsJWTTypedAccessTokensOnOptIn(t *testing.T) {
       audience         = "fileshare-a"
       subjects         = ["alice-sub"]
       access_token_typ = "JWT"
+      client_id        = "spa"
     }
   }
 `, a.URL)
@@ -187,8 +188,13 @@ func TestAdminOverHTTPSAcceptsJWTTypedAccessTokensOnOptIn(t *testing.T) {
 		token string
 		want  connect.Code // 0: answered
 	}{
-		{"an access token typed JWT", a.joseSign(t, claims(nil)), 0},
-		{"an access token typed at+jwt", a.joseSignAccess(t, claims(nil)), 0},
+		{"an access token typed JWT", a.joseSign(t, claims(map[string]any{"scope": "admin"})), 0},
+		{"an access token typed JWT with scp", a.joseSign(t, claims(map[string]any{"scp": []string{"admin"}})), 0},
+		{"an access token typed at+jwt", a.joseSignAccess(t, claims(map[string]any{"scope": "admin"})), 0},
+		// No nonce, no hash and the right audience: only the missing scope
+		// says it is not an access token.
+		{"a token typed JWT with no scope", a.joseSign(t, claims(nil)), connect.CodeUnauthenticated},
+		{"a token addressed to the login client too", a.joseSign(t, claims(map[string]any{"scope": "openid", "aud": []string{"fileshare-a", "spa"}})), connect.CodeUnauthenticated},
 		{"an ID token with a nonce", a.joseSign(t, claims(map[string]any{"nonce": "n-0S6"})), connect.CodeUnauthenticated},
 		{"an ID token with an at_hash", a.joseSign(t, claims(map[string]any{"at_hash": "77QmUPtjPfzWtF2AnpK9RQ"})), connect.CodeUnauthenticated},
 		{"an ID token with a c_hash", a.joseSign(t, claims(map[string]any{"c_hash": "LDktKdoQak3Pk0cnXxCltA"})), connect.CodeUnauthenticated},
@@ -214,6 +220,7 @@ func TestAdminWebConfigRefusals(t *testing.T) {
 		{"twice", adminWebBlock{Listen: ":8443", Issuers: []adminWebIssuer{ok, ok}}, true, "given twice"},
 		{"no audience", adminWebBlock{Listen: ":8443", Issuers: []adminWebIssuer{{Issuer: "https://i", Subjects: []string{"s"}}}}, true, "no audience"},
 		{"a typ that is neither", adminWebBlock{Listen: ":8443", Issuers: []adminWebIssuer{{Issuer: "https://i", Audience: "a", Subjects: []string{"s"}, AccessTokenTyp: "id+jwt"}}}, true, "access_token_typ"},
+		{"client is the audience", adminWebBlock{Listen: ":8443", Issuers: []adminWebIssuer{{Issuer: "https://i", Audience: "a", ClientID: "a", Subjects: []string{"s"}}}}, true, "client_id is the audience"},
 		{"nobody", adminWebBlock{Listen: ":8443", Issuers: []adminWebIssuer{{Issuer: "https://i", Audience: "a"}}}, true, "names no subject and no group"},
 	} {
 		if err := tc.w.check(tc.tls); err == nil || !strings.Contains(err.Error(), tc.want) {

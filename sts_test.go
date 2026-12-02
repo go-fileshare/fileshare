@@ -227,6 +227,20 @@ func TestSTS_AWSSDKIsTheJudge(t *testing.T) {
 	}
 }
 
+// With the login client named in the oidc block, a token addressed to it as
+// well as to this server is an ID token and buys nothing, whatever its claims.
+func TestSTS_ATokenAddressedToTheLoginClientIsRefused(t *testing.T) {
+	p := newIDP(t)
+	r := start(t, stsConfig(t, p, `client_id = "spa"`, ""))
+	if _, why := credsFor(t, r, assume(p.machineToken(t, "winpc-17", nil))); why != "" {
+		t.Fatalf("CONTROL: %s", why)
+	}
+	both := p.machineToken(t, "winpc-17", func(c map[string]any) { c["aud"] = []string{"fileshare", "spa"} })
+	if c, _ := credsFor(t, r, assume(both)); c != nil {
+		t.Error("a token also addressed to the login client was ACCEPTED")
+	}
+}
+
 func TestSTS_TokensThatAreRefused(t *testing.T) {
 	p := newIDP(t)
 	other := newIDP(t)

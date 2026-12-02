@@ -217,6 +217,11 @@ type oidcBlock struct {
 	// JWKSURL skips discovery, for a provider that publishes no
 	// /.well-known/openid-configuration.
 	JWKSURL string `hcl:"jwks_url,optional"`
+	// ClientID is the OAuth client that logs people in (the application the
+	// ID tokens are minted for). A token addressed to it as well as to this
+	// server is an ID token, whatever its claims say, and is refused. It must
+	// differ from audience; empty, nothing is checked.
+	ClientID string `hcl:"client_id,optional"`
 	// UsernameClaim is which claim names the person, in the names the shares
 	// are written with. Default preferred_username, then a VERIFIED email,
 	// then sub. "email" is accepted only with email_verified true (OpenID

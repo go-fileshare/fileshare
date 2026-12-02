@@ -122,6 +122,15 @@ func (g *webGate) authorize(ctx context.Context, procedure string) (context.Cont
 	if sign := idTokenSign(tok); sign != "" {
 		return refuse(connect.CodeUnauthenticated, fmt.Sprintf("a token from %s that is an ID token (%s), not an access token", w.Issuer, sign))
 	}
+	if loginClientAddressed(tok, w.ClientID, w.Audience) {
+		return refuse(connect.CodeUnauthenticated, fmt.Sprintf("a token from %s that is also addressed to the login client_id: an ID token", w.Issuer))
+	}
+	// With the "JWT" opt-in the typ header no longer tells an access token from
+	// an ID token, and an ID token with no nonce or hash claim passes the check
+	// above: an access token always has a scope, an ID token never does.
+	if w.typ() == "" && lacksScope(tok) {
+		return refuse(connect.CodeUnauthenticated, fmt.Sprintf("a token from %s with no scope or scp claim: not an access token", w.Issuer))
+	}
 	if !slices.Contains(w.Subjects, tok.Subject()) && !slices.ContainsFunc(tok.Groups(), func(g string) bool { return slices.Contains(w.Groups, g) }) {
 		return refuse(connect.CodePermissionDenied, fmt.Sprintf("%s %s is not an administrator here", w.Issuer, tok.Subject()))
 	}

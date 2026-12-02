@@ -6,6 +6,7 @@ import (
 	"context"
 	"fmt"
 	"net/http"
+	"slices"
 	"strings"
 	"time"
 
@@ -67,6 +68,21 @@ func idTokenSign(tok *oidc.Token) string {
 	return ""
 }
 
+// loginClientAddressed says a token is also addressed to the OAuth client that
+// logs people in: what an ID token is, and what an access token for a RESOURCE
+// is not. It applies only when a client_id is configured, and distinct from the
+// audience this server answers to (the same string would refuse every token).
+func loginClientAddressed(tok *oidc.Token, clientID, audience string) bool {
+	return clientID != "" && clientID != audience && slices.Contains(tok.Audience(), clientID)
+}
+
+// lacksScope says a token carries neither "scope" (RFC 9068 2.2.3, a string)
+// nor "scp" (Microsoft Entra, an array): what every access token a provider
+// mints for a client has, and an ID token never does. It is the check that
+// stands behind the access_token_typ = "JWT" opt-in, where the "typ" header
+// cannot tell the two apart and nonce, at_hash and c_hash may all be absent.
+func lacksScope(tok *oidc.Token) bool { return !tok.Has("scope") && !tok.Has("scp") }
+
 // bearer is the person a request's token is about, or "" and a reason.
 //
 // The reason goes to the server's own output. A client that sent a token this
@@ -96,6 +112,10 @@ func (s *server) tokenPrincipal(ctx context.Context, v *oidc.Verifier, raw strin
 	}
 	if sign := idTokenSign(tok); sign != "" {
 		fmt.Fprintf(s.out, "a token was refused: it is an ID token (%s), not an access token\n", sign)
+		return principal{}, nil, false
+	}
+	if b := s.cfg.OIDC; b != nil && loginClientAddressed(tok, b.ClientID, b.Audience) {
+		fmt.Fprintf(s.out, "a token was refused: it is also addressed to the login client_id, so it is an ID token, not an access token\n")
 		return principal{}, nil, false
 	}
 	name := tok.Username()

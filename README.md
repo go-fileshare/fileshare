@@ -1413,6 +1413,18 @@ block, `access_token_typ = "JWT"` (the default is `"at+jwt"`); the ID-token
 refusal stays. The WebDAV bearer of an `oidc` block applies the same
 ID-token refusal.
 
+⛔ With `access_token_typ = "JWT"` the header can no longer tell an access token
+from an ID token, and a provider is free to omit `nonce`, `at_hash` and
+`c_hash` from an ID token. Two more checks stand in: the token must carry a
+`scope` (or Entra's `scp`) claim, which an access token has and an ID token
+does not; and when the issuer block (or the `oidc` block) names the login
+application with `client_id = "..."`, a token addressed to it as well as to this
+server is refused. Name the client: without it the residual risk is an ID token
+of the login application that happens to carry a `scope` and this server's
+audience, which only a provider that mints such tokens can produce. The
+WebDAV bearer of an `oidc` block does not require a `scope`: its `typ` is not
+checked at all, so `client_id` is the check to rely on there.
+
 `--isolate` does not go with an `admin` block yet: there is no one process a
 change could be applied to.
 
@@ -1740,10 +1752,17 @@ protocol, what is encrypted and what is in the clear on purpose.
 **Guessing a password is slowed down, per source.** WebDAV Basic and S3
 signature checks count a source's own failures: 30 failed attempts from one
 address (an IPv6 address counts as its /64) in the window, or 10 for one
-(address, name) pair, are answered `429` with `Retry-After: 60` — S3 answers as
-the request failed. A correct password is never refused because of OTHER
-sources' failures, and a table that fills stops tracking new sources rather
-than refusing anybody. Behind a proxy every client is one address: name the
+(address, name) pair, are answered `429` with `Retry-After: 60` (an S3 request
+counts when its signature failed; a HEAD refused with 403 counts, since its
+answer has no body to tell a bad signature from a policy). Failures from one /24 (IPv4) or
+/48 (IPv6) in the window past 300 refuse the whole range. A name that is being
+guessed from anywhere is answered after a growing wait (none for 10 failures in
+a minute, then 200 ms doubling to 30 s) and never refused, so nobody can lock a
+person out by failing as them; at most 4096 requests wait at once, and past that
+they are answered at once. A correct password is never refused because of OTHER
+sources' failures, and a table that fills makes room for a new source by
+dropping the least-failing entries it samples, so a flood of one-off sources
+cannot hide the next one. Behind a proxy every client is one address: name the
 proxies with `trusted_proxies = ["10.0.0.0/24"]` on the `webdav` or `s3` serve
 block, and only a request arriving from one is believed about its client (by
 the right-most `X-Forwarded-For` hop that is not itself a trusted proxy). A

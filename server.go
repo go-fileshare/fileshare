@@ -800,20 +800,40 @@ func (s *server) seedRefusals(who map[string]*directory.Identity) {
 }
 
 // dummyVerify is what an unknown name costs: a constant-time comparison against
-// a fixed value, then the time a refusal takes at the source a name would have
-// gone to -- the source of a person picked at random, so that the delays an
-// attacker sees have the mix known names have. It never touches a real
-// account: a bind with a wrong password counts toward that user's lockout in
-// the directory and is logged against them.
+// a fixed value, then the time a refusal takes at the source a name is looked
+// up in first (defaultWhere): always the same one, so the time an unknown name
+// takes does not depend on which person a map happened to yield first. It
+// never touches a real account: a bind with a wrong password counts toward
+// that user's lockout in the directory and is logged against them.
 func (s *server) dummyVerify(password string) {
 	got, want := sha256.Sum256([]byte(password)), sha256.Sum256([]byte("fileshare dummy credential"))
 	subtle.ConstantTimeCompare(got[:], want[:])
-	where := ""
-	for _, id := range s.people() { // map order is random: one is enough
-		where = id.Where()
-		break
+	dummySleep(s.refusals.of(s.defaultWhere()))
+}
+
+// defaultWhere is the source of people an unknown name is looked up at first:
+// the first source in the lookup order (the configuration file's own, then each
+// users block as written) that holds anybody. Without an order to read, the
+// least source name, so that the answer is still the same every time.
+func (s *server) defaultWhere() string {
+	held := map[string]bool{}
+	for _, id := range s.people() {
+		held[id.Where()] = true
 	}
-	dummySleep(s.refusals.of(where))
+	if s.dir != nil {
+		for _, src := range s.dir.Sources() {
+			if d := src.Describe(); held[d] {
+				return d
+			}
+		}
+	}
+	least := ""
+	for w := range held {
+		if least == "" || w < least {
+			least = w
+		}
+	}
+	return least
 }
 
 // keysFor is what SFTP asks. The lines a directory holds are parsed here,

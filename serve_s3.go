@@ -106,11 +106,11 @@ func (h *s3ByUser) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// with one is: counted by the same throttle, for this source only.
 	t := h.server.throttle()
 	src := clientSource(r, h.server.proxiesFor("s3"))
-	if t.blocked(src, user) {
+	if !t.admit(r.Context(), src, user) {
 		refuseThrottled(w)
 		return
 	}
-	watch := &sigWatch{ResponseWriter: w}
+	watch := &sigWatch{ResponseWriter: w, head: r.Method == http.MethodHead}
 	srv.ServeHTTP(watch, r)
 	if watch.badSignature() {
 		t.fail(src, user)
@@ -124,7 +124,10 @@ func (h *s3ByUser) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 type sigWatch struct {
 	http.ResponseWriter
 	status int
-	head   []byte
+	// body is the start of a 403's answer; head says the request was a HEAD,
+	// whose answer has no body to read the reason from.
+	body []byte
+	head bool
 }
 
 func (w *sigWatch) WriteHeader(code int) {
@@ -138,8 +141,8 @@ func (w *sigWatch) Write(b []byte) (int, error) {
 	if w.status == 0 {
 		w.status = http.StatusOK
 	}
-	if w.status == http.StatusForbidden && len(w.head) < 1024 {
-		w.head = append(w.head, b[:min(len(b), 1024-len(w.head))]...)
+	if w.status == http.StatusForbidden && len(w.body) < 1024 {
+		w.body = append(w.body, b[:min(len(b), 1024-len(w.body))]...)
 	}
 	return w.ResponseWriter.Write(b)
 }
@@ -148,8 +151,16 @@ func (w *sigWatch) Write(b []byte) (int, error) {
 func (w *sigWatch) Unwrap() http.ResponseWriter { return w.ResponseWriter }
 
 func (w *sigWatch) badSignature() bool {
-	// head is only ever filled on a 403 (Write), so an empty one is any other answer.
-	body := string(w.head)
+	// A HEAD is answered without a body, so the reason cannot be read: every 403
+	// to one counts. The library has no hook that says the signature failed, and
+	// a HEAD with a wrong signature must not be a free guess. The cost is that a
+	// HEAD a policy denies is counted too, like a failed login: the pair limit
+	// is per minute and per source.
+	if w.head {
+		return w.status == http.StatusForbidden
+	}
+	// body is only ever filled on a 403 (Write), so an empty one is any other answer.
+	body := string(w.body)
 	return strings.Contains(body, "SignatureDoesNotMatch") || strings.Contains(body, "InvalidAccessKeyId")
 }
 

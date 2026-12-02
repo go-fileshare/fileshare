@@ -3,10 +3,12 @@
 package main
 
 import (
+	"context"
 	"net/http"
 	"net/netip"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -15,28 +17,46 @@ import (
 // before a password is checked. One throttle serves every protocol that checks
 // a password over HTTP (WebDAV Basic, S3 signatures).
 //
-// ⛔ What is counted is the failures of the SAME SOURCE, never anybody else's:
+// ⛔ What REFUSES is the failures of the SAME SOURCE (or its own network),
+// never of somebody else's name:
 //
 //   - per source: the address (an IPv6 one as its /64);
-//   - per (source, name): so that one source cannot hammer one account.
+//   - per (source, name): so that one source cannot hammer one account;
+//   - per network: the /24 (IPv4) or /48 (IPv6) the source is in, a wall for
+//     a guesser who owns a whole range and so a source for every attempt.
 //
-// There is deliberately no per-name counter shared between sources. One would
-// let any stranger lock a person out by failing as them from anywhere, and the
-// right password would then be refused. Guesses spread over many sources are
-// each bounded by their source's limit; telling those apart from a crowd behind
-// one proxy is what trusted_proxies is for (X-Forwarded-For is believed only
-// from the listed proxies).
+// What only DELAYS is the name: failures as a name from ANY source slow that
+// name's answers down (delayFor) and never refuse them.
+//
+// A per-name REFUSAL would let any stranger lock a person out by failing as
+// them from anywhere, so the name counter only delays, up to basicDelayMax,
+// and the right password is still answered. Guesses spread over many sources
+// are each bounded by their source's limit; telling those apart from a crowd
+// behind one proxy is what trusted_proxies is for (X-Forwarded-For is believed
+// only from the listed proxies).
 //
 // Memory is bounded: two generations of at most basicTable keys each. A key
-// that finds the table full is NOT tracked -- the throttle fails open for it,
-// so flooding it with names or sources can never refuse somebody else; it can
-// only stop the throttle noticing the flood's own newcomers, which every other
-// bound still covers.
+// that finds a table full takes the place of the least-failing of a few
+// entries sampled from it, so a new source or name is ALWAYS counted and a
+// flood of one-off keys can only push out other one-off keys: whoever has
+// failed the most stays. The throttle never fails open for a source.
 const (
 	basicFailsPerSource = 30
 	basicFailsPerPair   = 10
+	basicFailsPerNet    = 300
 	basicTable          = 10000
 	basicNameMax        = 256
+	// basicEvictSample is how many entries are looked at to pick the one to
+	// evict: constant work under the lock, whatever the table's size.
+	basicEvictSample = 8
+	// basicDelayFree is how many failures of a name in a minute are answered at
+	// once; past them the answer waits 100 ms << (n - free), at most basicDelayMax.
+	basicDelayFree = 10
+	basicDelayMax  = 30 * time.Second
+	// basicDelayHolders bounds the requests waiting at once. A full house
+	// answers at once: the other walls hold, and a wait must not become the
+	// way to tie up every goroutine of the server.
+	basicDelayHolders = 4096
 )
 
 // failTable counts failures per key in a sliding minute (two generations).
@@ -79,42 +99,126 @@ func (t *failTable) over(key string) bool {
 	return t.cur[key]+t.weight(t.prev[key], now) >= t.limit
 }
 
-// add counts one failure, unless the table is full of other keys.
+// count is what the key has failed in the sliding minute.
+func (t *failTable) count(key string) int {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	now := t.roll()
+	return t.cur[key] + t.weight(t.prev[key], now)
+}
+
+// add counts one failure. A key the full table does not hold yet takes the
+// place of the least-failing of a few entries: it is always counted.
 func (t *failTable) add(key string) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	t.roll()
 	if _, there := t.cur[key]; !there && len(t.cur) >= t.max {
-		return
+		victim, low, seen := "", 0, 0
+		for k, n := range t.cur { // map order starts anywhere: a sample
+			if seen == 0 || n < low {
+				victim, low = k, n
+			}
+			if seen++; seen >= basicEvictSample {
+				break
+			}
+		}
+		delete(t.cur, victim)
 	}
 	t.cur[key]++
 }
 
-type authThrottle struct{ src, pair *failTable }
+type authThrottle struct {
+	src, pair, net, name *failTable
+	// waiting counts the requests held by a delay.
+	waiting atomic.Int64
+}
 
 func newAuthThrottle(now func() time.Time) *authThrottle {
 	return &authThrottle{
 		src:  newFailTable(now, basicFailsPerSource, basicTable),
 		pair: newFailTable(now, basicFailsPerPair, basicTable),
+		net:  newFailTable(now, basicFailsPerNet, basicTable),
+		name: newFailTable(now, 0, basicTable),
 	}
 }
 
-func pairKey(src, name string) string {
+// networkOf is the wider range a source belongs to: an IPv4 address as its
+// /24, an IPv6 source (already its /64) as its /48; anything else as written.
+func networkOf(src string) string {
+	if p, err := netip.ParsePrefix(src); err == nil && p.Addr().Is6() {
+		q, _ := p.Addr().Prefix(48)
+		return q.String()
+	}
+	if a, err := netip.ParseAddr(src); err == nil && a.Is4() {
+		q, _ := a.Prefix(24)
+		return q.String()
+	}
+	return src
+}
+
+func nameKey(name string) string {
 	name = strings.ToLower(name)
 	if len(name) > basicNameMax {
 		name = name[:basicNameMax]
 	}
-	return src + "\x00" + name
+	return name
 }
 
-// blocked: this source, or this source as this name, has failed too often.
+// throttleSleep waits d or until ctx ends; a variable so a test can see it.
+var throttleSleep = realThrottleSleep
+
+func realThrottleSleep(ctx context.Context, d time.Duration) {
+	tm := time.NewTimer(d)
+	defer tm.Stop()
+	select {
+	case <-tm.C:
+	case <-ctx.Done():
+	}
+}
+
+// delayFor is how long a name's answers wait after its failures.
+func delayFor(n int) time.Duration {
+	if n <= basicDelayFree {
+		return 0
+	}
+	shift := n - basicDelayFree
+	if shift > 9 { // 100 ms << 9 is past the cap, and a shift must not overflow
+		return basicDelayMax
+	}
+	return min(basicDelayMax, 100*time.Millisecond<<shift)
+}
+
+// admit says whether the attempt may be checked: false is a refusal (429) to
+// write. Past the walls, a name that is being guessed makes its answers wait.
+func (t *authThrottle) admit(ctx context.Context, src, name string) bool {
+	if t.blocked(src, name) {
+		return false
+	}
+	if d := delayFor(t.name.count(nameKey(name))); d > 0 {
+		if t.waiting.Add(1) <= basicDelayHolders {
+			throttleSleep(ctx, d)
+		}
+		t.waiting.Add(-1)
+	}
+	return true
+}
+
+func pairKey(src, name string) string {
+	return src + "\x00" + nameKey(name)
+}
+
+// blocked: this source, this source as this name, or the network it is in, has
+// failed too often.
 func (t *authThrottle) blocked(src, name string) bool {
-	return t.src.over(src) || t.pair.over(pairKey(src, name))
+	return t.src.over(src) || t.pair.over(pairKey(src, name)) || t.net.over(networkOf(src))
 }
 
 func (t *authThrottle) fail(src, name string) {
 	t.src.add(src)
 	t.pair.add(pairKey(src, name))
+	t.net.add(networkOf(src))
+	t.name.add(nameKey(name))
 }
 
 // throttle is the server's, made on first use.
@@ -139,7 +243,7 @@ func (s *server) basicLogin(w http.ResponseWriter, r *http.Request) (name string
 	}
 	t := s.throttle()
 	src := clientSource(r, s.proxiesFor("webdav"))
-	if t.blocked(src, name) {
+	if !t.admit(r.Context(), src, name) {
 		refuseThrottled(w)
 		return name, false, true
 	}

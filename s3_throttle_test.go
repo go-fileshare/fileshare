@@ -33,6 +33,35 @@ func TestSigWatchCountsOnlySignatureRefusals(t *testing.T) {
 	}
 }
 
+// A HEAD is answered without a body, so every 403 to one counts; anything else
+// does not.
+func TestSigWatchCountsAHeadRefusal(t *testing.T) {
+	for status, want := range map[int]bool{
+		http.StatusForbidden: true, http.StatusOK: false, http.StatusNotFound: false,
+	} {
+		w := &sigWatch{ResponseWriter: httptest.NewRecorder(), head: true}
+		w.WriteHeader(status)
+		if got := w.badSignature(); got != want {
+			t.Errorf("HEAD %d: %v, want %v", status, got, want)
+		}
+	}
+}
+
+// Wrong signatures sent as HEAD are guesses like any other: they are counted.
+func TestS3HeadGuessesAreThrottled(t *testing.T) {
+	r := start(t, s3Config(t, t.TempDir()))
+	for i := 0; i < basicFailsPerPair; i++ {
+		resp, _ := s3Do(t, r, "alice", "wrong", http.MethodHead, "/")
+		if resp.StatusCode != http.StatusForbidden {
+			t.Fatalf("guess %d: %d, want 403", i, resp.StatusCode)
+		}
+	}
+	resp, _ := s3Do(t, r, "alice", "wrong", http.MethodHead, "/")
+	if resp.StatusCode != http.StatusTooManyRequests {
+		t.Errorf("past the limit a HEAD guess is answered %d, want 429", resp.StatusCode)
+	}
+}
+
 // A static-key S3 client guesses a password with every signature, so the same
 // throttle that answers Basic guesses answers these: a source past its failures
 // is refused (429) -- the right key included -- and a refusal that is not about

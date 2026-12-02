@@ -975,6 +975,15 @@ func (c *config) check() error {
 		case o.Audience == "":
 			return fmt.Errorf("the oidc block has no audience: a token minted for another service is a " +
 				"valid token, and a server that does not check accepts every one that provider ever signed")
+		case (c.servesProtocol("webdav") || c.stsOn()) && o.ClientID == "":
+			// ⛔ A token over webdav or STS must not be an ID token, and nothing in
+			// its claims says so for certain where a provider types both "JWT":
+			// what does is the application that logs people in, which an ID token
+			// is addressed to and an access token for this server is not.
+			return fmt.Errorf("the oidc block has no client_id: the OAuth application that logs people in, " +
+				"so that an ID token minted for it is refused (it must differ from the audience)")
+		case o.ClientID != "" && o.ClientID == o.Audience:
+			return fmt.Errorf("oidc client_id is the audience: every token this server accepts is addressed to it, and every one would be refused")
 		case !c.servesProtocol("webdav") && !c.stsOn() && !(c.servesProtocol("sftp") && (o.SSHCAFile != "" || o.OpksshClientID != "")):
 			// ⛔ Not a warning: a configuration that names a provider and
 			// serves nothing that can carry its word does not do what it says.

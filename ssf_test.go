@@ -219,6 +219,7 @@ func TestSharedSignalsRevokeWhatWasIssuedBefore(t *testing.T) {
 oidc {
   issuer   = %q
   audience = "fileshare"
+  client_id = "app"
 }
 ssf {
   transmitter = %q

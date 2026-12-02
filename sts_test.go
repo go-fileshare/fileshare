@@ -74,6 +74,9 @@ func stsConfig(t *testing.T, p *idp, oidc, serve string) string {
 	dir := t.TempDir()
 	photos := image(t, dir, "photos.img", map[string]string{"/holiday.txt": "a beach"})
 	vault := image(t, dir, "vault.img", map[string]string{"/key.txt": "other-pc only"})
+	if !strings.Contains(oidc, "client_id") {
+		oidc += "\n  client_id = \"app\""
+	}
 	return fmt.Sprintf(`
 name = "TESTFS"
 oidc {
@@ -588,6 +591,7 @@ user "alice" { password_file = %q }
 oidc {
   issuer   = %q
   audience = "fileshare"
+  client_id = "app"
 }
 share "photos" {
   image = %q
@@ -643,7 +647,7 @@ func TestSTS_ConfigurationRefusals(t *testing.T) {
 		_, err := loadConfig([]string{write(t, t.TempDir(), "c.hcl", body)})
 		return err
 	}
-	oidcBlock := fmt.Sprintf("oidc {\n issuer = %q\n audience = \"fileshare\"\n}\n", p.URL)
+	oidcBlock := fmt.Sprintf("oidc {\n issuer = %q\n audience = \"fileshare\"\n client_id = \"app\"\n}\n", p.URL)
 	share := fmt.Sprintf("share \"x\" {\n image = %q\n allow = [\"oidc:user:m\"]\n}\n", img)
 	for name, c := range map[string]struct{ body, want string }{
 		"static keys off and no sts": {oidcBlock + share + `serve "s3" {

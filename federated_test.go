@@ -28,6 +28,7 @@ func TestSharesNamedByTheProvider(t *testing.T) {
 oidc {
   issuer   = %q
   audience = "fileshare"
+  client_id = "app"
 }
 
 share "photos" {
@@ -141,6 +142,7 @@ func TestProviderRulesAreChecked(t *testing.T) {
 		"a malformed rule": {fmt.Sprintf(`oidc {
   issuer   = "https://idp.example.org"
   audience = "fileshare"
+  client_id = "app"
 }
 share "x" {
   image = %q
@@ -149,6 +151,7 @@ share "x" {
 		"a writer rule that may not connect": {fmt.Sprintf(`oidc {
   issuer   = "https://idp.example.org"
   audience = "fileshare"
+  client_id = "app"
 }
 share "x" {
   image   = %q

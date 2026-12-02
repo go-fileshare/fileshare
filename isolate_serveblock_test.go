@@ -183,7 +183,7 @@ func TestServeOneRefusesSSFAndAnEmptyShareList(t *testing.T) {
 	for _, tc := range []struct {
 		name, cfg, only, want string
 	}{
-		{"an ssf block", share + serve + "oidc {\n  issuer = \"https://idp.example\"\n  audience = \"fileshare\"\n}\nssf {\n  audience = \"a\"\n  state_file = \"" + hclPath(dir) + "/ssf.json\"\n  transmitter = \"https://x\"\n  token_file = \"" + hclPath(dir) + "/tok\"\n}\n", "t", "not run with --isolate"},
+		{"an ssf block", share + serve + "oidc {\n  issuer = \"https://idp.example\"\n  audience = \"fileshare\"\n  client_id = \"app\"\n}\nssf {\n  audience = \"a\"\n  state_file = \"" + hclPath(dir) + "/ssf.json\"\n  transmitter = \"https://x\"\n  token_file = \"" + hclPath(dir) + "/tok\"\n}\n", "t", "not run with --isolate"},
 		{"no share of that name", share + serve, "nope", "no shares"},
 	} {
 		cfgPath := write(t, dir, "c.hcl", tc.cfg)

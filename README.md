@@ -1421,9 +1421,12 @@ does not; and when the issuer block (or the `oidc` block) names the login
 application with `client_id = "..."`, a token addressed to it as well as to this
 server is refused. Name the client: without it the residual risk is an ID token
 of the login application that happens to carry a `scope` and this server's
-audience, which only a provider that mints such tokens can produce. The
-WebDAV bearer of an `oidc` block does not require a `scope`: its `typ` is not
-checked at all, so `client_id` is the check to rely on there.
+audience, which only a provider that mints such tokens can produce. An `oidc`
+block that serves WebDAV or STS **must** name `client_id`, and it must differ
+from the `audience` (the configuration is refused otherwise). The WebDAV bearer
+does not require a `scope`: Entra's application tokens carry `roles` instead,
+and its `typ` is not checked at all, so `client_id` is the check to rely on
+there.
 
 `--isolate` does not go with an `admin` block yet: there is no one process a
 change could be applied to.
@@ -1754,20 +1757,25 @@ signature checks count a source's own failures: 30 failed attempts from one
 address (an IPv6 address counts as its /64) in the window, or 10 for one
 (address, name) pair, are answered `429` with `Retry-After: 60` (an S3 request
 counts when its signature failed; a HEAD refused with 403 counts, since its
-answer has no body to tell a bad signature from a policy). Failures from one /24 (IPv4) or
-/48 (IPv6) in the window past 300 refuse the whole range. A name that is being
-guessed from anywhere is answered after a growing wait (none for 10 failures in
-a minute, then 200 ms doubling to 30 s) and never refused, so nobody can lock a
-person out by failing as them; at most 4096 requests wait at once, and past that
-they are answered at once. A correct password is never refused because of OTHER
-sources' failures, and a table that fills makes room for a new source by
+answer has no body to tell a bad signature from a policy: the price is that a
+client whose HEADs a policy keeps denying can fill its own allowance, never
+anybody else's). Failures from one /24 (IPv4) or
+/48 (IPv6) in the window past 300 refuse the whole range. On WebDAV Basic, a
+name that is being guessed from anywhere makes the answer to a WRONG password
+wait (none for 10 failures in a minute, then 200 ms doubling to 30 s): the
+password is checked first, so the right one is answered at once whoever has
+failed as that person, and nobody can lock a person out by failing as them. At
+most 4096 failures wait at once, 64 per name, and past that a failure is
+refused (`429`), never answered at once. S3 signature checks have no such
+wait, only the walls above. A table that fills makes room for a new source by
 dropping the least-failing entries it samples, so a flood of one-off sources
 cannot hide the next one. Behind a proxy every client is one address: name the
 proxies with `trusted_proxies = ["10.0.0.0/24"]` on the `webdav` or `s3` serve
 block, and only a request arriving from one is believed about its client (by
-the right-most `X-Forwarded-For` hop that is not itself a trusted proxy). A
-refusal takes as long as a check does for the same kind of source, so timing
-does not tell a name that exists from one that does not. SMB's NTLM check is
+the right-most `X-Forwarded-For` hop that is not itself a trusted proxy). Every
+failed login takes at least as long as the slowest refusal this server has seen
+(20 ms before it has seen any), so timing tells neither a name that exists from
+one that does not, nor which source holds it. SMB's NTLM check is
 done inside the SMB library and is **not** throttled here: do not expose it to
 networks you do not trust, or turn it off with `ntlm = false` and a `kerberos`
 block.

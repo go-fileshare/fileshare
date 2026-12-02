@@ -774,14 +774,23 @@ func (s *server) matches(user, password string) bool {
 	start := time.Now()
 	err := id.Verify(password)
 	if err != nil {
-		s.refusals.learn(id.Where(), time.Since(start))
+		took := time.Since(start)
+		s.refusals.learn(id.Where(), took)
+		// Every failure takes the same: whichever source holds a name, how long
+		// its refusal took must not say where it lives.
+		if pad := s.refusals.floor() - took; pad > 0 {
+			padSleep(pad)
+		}
 	}
 	return err == nil
 }
 
-// dummySleep is how an unknown name spends the time a bind would have taken;
-// a variable so a test can see it.
-var dummySleep = time.Sleep
+// dummySleep is how an unknown name spends the time a refusal takes; padSleep
+// is how a known one is brought up to it. Variables so a test can see them.
+var (
+	dummySleep = time.Sleep
+	padSleep   = time.Sleep
+)
 
 // seedRefusals measures, once per source of people the configuration file
 // itself holds, how long a refusal takes -- a wrong password against a local
@@ -800,40 +809,14 @@ func (s *server) seedRefusals(who map[string]*directory.Identity) {
 }
 
 // dummyVerify is what an unknown name costs: a constant-time comparison against
-// a fixed value, then the time a refusal takes at the source a name is looked
-// up in first (defaultWhere): always the same one, so the time an unknown name
-// takes does not depend on which person a map happened to yield first. It
-// never touches a real account: a bind with a wrong password counts toward
-// that user's lockout in the directory and is logged against them.
+// a fixed value, then the floor every failed login takes (refusals.floor), the
+// same for a name any source holds. It never touches a real account: a bind with
+// a wrong password counts toward that user's lockout in the directory and is
+// logged against them.
 func (s *server) dummyVerify(password string) {
 	got, want := sha256.Sum256([]byte(password)), sha256.Sum256([]byte("fileshare dummy credential"))
 	subtle.ConstantTimeCompare(got[:], want[:])
-	dummySleep(s.refusals.of(s.defaultWhere()))
-}
-
-// defaultWhere is the source of people an unknown name is looked up at first:
-// the first source in the lookup order (the configuration file's own, then each
-// users block as written) that holds anybody. Without an order to read, the
-// least source name, so that the answer is still the same every time.
-func (s *server) defaultWhere() string {
-	held := map[string]bool{}
-	for _, id := range s.people() {
-		held[id.Where()] = true
-	}
-	if s.dir != nil {
-		for _, src := range s.dir.Sources() {
-			if d := src.Describe(); held[d] {
-				return d
-			}
-		}
-	}
-	least := ""
-	for w := range held {
-		if least == "" || w < least {
-			least = w
-		}
-	}
-	return least
+	dummySleep(s.refusals.floor())
 }
 
 // keysFor is what SFTP asks. The lines a directory holds are parsed here,

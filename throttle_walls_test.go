@@ -5,6 +5,8 @@ package main
 import (
 	"context"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"testing"
 	"time"
 
@@ -98,31 +100,95 @@ func TestANameBeingGuessedIsDelayedNotRefused(t *testing.T) {
 	throttleSleep = func(_ context.Context, d time.Duration) { slept = append(slept, d) }
 	t.Cleanup(func() { throttleSleep = realThrottleSleep })
 
-	for i := 0; i < basicDelayFree; i++ {
+	for i := 0; i < basicDelayFree-1; i++ {
 		th.fail(fmt.Sprintf("192.0.%d.1", i), "Alice")
 	}
-	if !th.admit(context.Background(), "198.51.100.1", "alice") || len(slept) != 0 {
+	if !th.failed(context.Background(), "198.51.100.1", "alice") || len(slept) != 0 {
 		t.Fatalf("within the free failures: delays %v", slept)
 	}
-	th.fail("192.0.99.1", "alice")
-	if !th.admit(context.Background(), "198.51.100.1", "ALICE") {
+	// Strangers' failures as alice: another source is not refused, and its
+	// failure now waits.
+	if th.blocked("198.51.100.77", "ALICE") {
 		t.Fatal("a name that is being guessed was refused to somebody else")
+	}
+	if !th.failed(context.Background(), "198.51.100.2", "ALICE") {
+		t.Fatal("a failure within the house was refused")
 	}
 	if len(slept) != 1 || slept[0] != 200*time.Millisecond {
 		t.Errorf("delays = %v, want one of 200ms", slept)
 	}
-	if !th.admit(context.Background(), "198.51.100.1", "bob") || len(slept) != 1 {
+	if !th.failed(context.Background(), "198.51.100.3", "bob") || len(slept) != 1 {
 		t.Errorf("another name was delayed: %v", slept)
 	}
+}
 
-	// A full house answers at once rather than holding one more goroutine.
+// Whoever failed as alice, her RIGHT password is answered at once: the
+// password is verified before anything waits, and only a failure is delayed.
+func TestTheRightPasswordIsNeverDelayed(t *testing.T) {
+	now := time.Unix(1e9, 0)
+	th := newAuthThrottle(func() time.Time { return now })
+	var slept []time.Duration
+	throttleSleep = func(_ context.Context, d time.Duration) { slept = append(slept, d) }
+	t.Cleanup(func() { throttleSleep = realThrottleSleep })
+	for i := 0; i < 20; i++ {
+		th.fail(fmt.Sprintf("192.0.%d.1", i), "alice")
+	}
+	s := &server{cfg: &config{}, who: map[string]*directory.Identity{"alice": directory.NewIdentity("alice",
+		directory.WithVerifier(func(p string) error {
+			if p == "right" {
+				return nil
+			}
+			return directory.ErrWrongPassword
+		}))}}
+	s.basicOnce.Do(func() { s.basic = th })
+	get := func(pw string) int {
+		r := httptest.NewRequest(http.MethodGet, "/", nil)
+		r.RemoteAddr = "198.51.100.9:1234"
+		r.SetBasicAuth("alice", pw)
+		w := httptest.NewRecorder()
+		if _, ok, refused := s.basicLogin(w, r); refused {
+			return w.Code
+		} else if ok {
+			return http.StatusOK
+		}
+		return http.StatusUnauthorized
+	}
+	if c := get("right"); c != http.StatusOK || len(slept) != 0 {
+		t.Fatalf("the right password after 20 foreign failures: %d, waits %v", c, slept)
+	}
+	if c := get("wrong"); c != http.StatusUnauthorized || len(slept) != 1 {
+		t.Errorf("a wrong password: %d, waits %v, want 401 after one wait", c, slept)
+	}
+}
+
+// A full house refuses a failure rather than letting it skip the wait, and so
+// does one name that already has its share waiting.
+func TestAFullHouseRefusesFailuresNeverSkipsTheWait(t *testing.T) {
+	now := time.Unix(1e9, 0)
+	th := newAuthThrottle(func() time.Time { return now })
+	var slept []time.Duration
+	throttleSleep = func(_ context.Context, d time.Duration) { slept = append(slept, d) }
+	t.Cleanup(func() { throttleSleep = realThrottleSleep })
+	for i := 0; i < basicDelayFree+1; i++ {
+		th.fail(fmt.Sprintf("192.0.%d.1", i), "alice")
+	}
 	th.waiting.Store(basicDelayHolders)
-	th.admit(context.Background(), "198.51.100.1", "alice")
-	if len(slept) != 1 {
-		t.Errorf("a wait began with %d already waiting: %v", basicDelayHolders, slept)
+	if th.failed(context.Background(), "198.51.100.1", "alice") || len(slept) != 0 {
+		t.Errorf("a failure past the house was answered: waits %v", slept)
 	}
 	if th.waiting.Load() != basicDelayHolders {
-		t.Errorf("waiting = %d after the answer, want %d", th.waiting.Load(), basicDelayHolders)
+		t.Errorf("waiting = %d, want %d", th.waiting.Load(), basicDelayHolders)
+	}
+	th.waiting.Store(0)
+	th.pending = map[string]int{"alice": basicDelayPerName}
+	if th.failed(context.Background(), "198.51.100.1", "alice") || len(slept) != 0 {
+		t.Errorf("a failure past the name's share was answered: waits %v", slept)
+	}
+	if !th.failed(context.Background(), "198.51.100.1", "bob") {
+		t.Error("another name was refused")
+	}
+	if th.waiting.Load() != 0 || th.pending["alice"] != basicDelayPerName {
+		t.Errorf("places leaked: waiting %d, pending %v", th.waiting.Load(), th.pending)
 	}
 }
 
@@ -139,13 +205,10 @@ func TestTheDelayEndsWithTheRequest(t *testing.T) {
 	}
 }
 
-// An unknown name spends the time of ONE source, the first of the lookup
-// order that holds anybody, however the map of people happens to iterate.
-func TestUnknownNameSpendsTheFirstSourcesTime(t *testing.T) {
-	file := directory.NewIdentity("a", directory.From("the file"))
-	ldap := directory.NewIdentity("b", directory.From("ldap"))
-	s := &server{who: map[string]*directory.Identity{"b": ldap, "a": file}}
-	s.dir = directory.NewSet(&directory.Static{Name: "the file"}, &directory.Static{Name: "ldap"})
+// A failed login takes the same whichever source holds the name: the slowest
+// refusal learned, and an unknown name spends exactly that.
+func TestEveryFailureTakesTheSlowestRefusal(t *testing.T) {
+	s := &server{}
 	s.refusals.learn("the file", time.Millisecond)
 	s.refusals.learn("ldap", 90*time.Millisecond)
 	var slept []time.Duration
@@ -155,14 +218,12 @@ func TestUnknownNameSpendsTheFirstSourcesTime(t *testing.T) {
 		s.dummyVerify("x")
 	}
 	for _, d := range slept {
-		if d != time.Millisecond {
-			t.Fatalf("an unknown name slept %v, want %v every time", d, time.Millisecond)
+		if d != 90*time.Millisecond {
+			t.Fatalf("an unknown name slept %v, want %v every time", d, 90*time.Millisecond)
 		}
 	}
-	// With no order to read, the least name, still the same every time.
-	s.dir = nil
-	if got := s.defaultWhere(); got != "ldap" {
-		t.Errorf("without an order: %q, want ldap", got)
+	if got := (&refusalTimes{}).floor(); got != refusalUnseeded {
+		t.Errorf("floor with nothing learned = %v, want %v", got, refusalUnseeded)
 	}
 }
 

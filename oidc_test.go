@@ -30,6 +30,7 @@ func TestATokenOpensWebDAVAndNothingElse(t *testing.T) {
 oidc {
   issuer      = %q
   audience    = "fileshare"
+  client_id    = "app"
   local_names = true   # this provider's names are this file's names
 }
 
@@ -124,6 +125,7 @@ func TestTheWebDAVBearerRefusesAnIDToken(t *testing.T) {
 oidc {
   issuer      = %q
   audience    = "fileshare"
+  client_id    = "app"
   local_names = true
 }
 
@@ -158,6 +160,7 @@ func TestTrustAllAcceptsAnybodyTheProviderVouchesFor(t *testing.T) {
 oidc {
   issuer    = %q
   audience  = "fileshare"
+  client_id  = "app"
   trust_all = true
 }
 
@@ -203,6 +206,7 @@ func TestOIDCWithoutWebDAVIsRefused(t *testing.T) {
 oidc {
   issuer   = "https://login.example.test"
   audience = "fileshare"
+  client_id = "app"
 }
 
 share "open" { image = %q }
@@ -221,6 +225,7 @@ serve %q {}
 oidc {
   issuer      = "https://login.example.test"
   audience    = "fileshare"
+  client_id    = "app"
   ssh_ca_file = %q
 }
 
@@ -247,6 +252,35 @@ share "open" { image = %q }
 	}
 }
 
+// A provider block that serves WebDAV or STS names the login client: without
+// it an ID token minted for the app could not be told from an access token.
+func TestTheOIDCBlockNamesTheLoginClient(t *testing.T) {
+	dir := t.TempDir()
+	img := image(t, dir, "open.img", map[string]string{"/b.txt": "b"})
+	for name, c := range map[string]struct{ client, want string }{
+		"missing":          {"", "no client_id"},
+		"the audience":     {`client_id = "fileshare"`, "client_id is the audience"},
+		"another one (ok)": {`client_id = "app"`, ""},
+	} {
+		body := fmt.Sprintf(`
+oidc {
+  issuer   = "https://login.example.test"
+  audience = "fileshare"
+  %s
+}
+
+share "open" { image = %q }
+`, c.client, hclPath(img)) + serveBlocks()
+		_, err := loadConfig([]string{write(t, dir, strings.ReplaceAll(name, " ", "_")+".hcl", body)})
+		switch {
+		case c.want == "" && err != nil:
+			t.Errorf("%s: refused: %v", name, err)
+		case c.want != "" && (err == nil || !strings.Contains(err.Error(), c.want)):
+			t.Errorf("%s: error = %v, want %q", name, err, c.want)
+		}
+	}
+}
+
 // check says which protocols a token can be carried by, which is one.
 func TestCheckSaysWhereATokenWorks(t *testing.T) {
 	needUsers(t)
@@ -257,6 +291,7 @@ func TestCheckSaysWhereATokenWorks(t *testing.T) {
 oidc {
   issuer   = %q
   audience = "fileshare"
+  client_id = "app"
 }
 
 share "open" { image = %q }
@@ -390,6 +425,7 @@ func TestAProviderNameIsNotALocalAccountUnlessSaidSo(t *testing.T) {
 oidc {
   issuer   = %q
   audience = "fileshare"
+  client_id = "app"
 }
 
 share "photos" {

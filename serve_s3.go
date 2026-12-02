@@ -106,7 +106,7 @@ func (h *s3ByUser) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// with one is: counted by the same throttle, for this source only.
 	t := h.server.throttle()
 	src := clientSource(r, h.server.proxiesFor("s3"))
-	if !t.admit(r.Context(), src, user) {
+	if t.blocked(src, user) {
 		refuseThrottled(w)
 		return
 	}

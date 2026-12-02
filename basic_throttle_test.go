@@ -199,9 +199,10 @@ func TestUnknownUserDoesTheSameWorkWithoutTouchingAnAccount(t *testing.T) {
 		return directory.ErrWrongPassword
 	}))
 	s := &server{who: map[string]*directory.Identity{"eli": known}}
-	var slept []time.Duration
+	var slept, padded []time.Duration
 	dummySleep = func(d time.Duration) { slept = append(slept, d) }
-	t.Cleanup(func() { dummySleep = time.Sleep })
+	padSleep = func(d time.Duration) { padded = append(padded, d) }
+	t.Cleanup(func() { dummySleep, padSleep = time.Sleep, time.Sleep })
 
 	if s.matches("eli", "x") {
 		t.Fatal("a wrong password matched")
@@ -209,13 +210,17 @@ func TestUnknownUserDoesTheSameWorkWithoutTouchingAnAccount(t *testing.T) {
 	if calls != 1 {
 		t.Fatalf("known name: %d checks, want 1", calls)
 	}
+	// The known failure is padded up to the floor; the unknown one spends it all.
+	if len(padded) != 1 || padded[0] <= 0 || padded[0] > refusalUnseeded {
+		t.Fatalf("a known failure was not padded to the floor: %v", padded)
+	}
 	if s.matches("nobody", "x") {
 		t.Fatal("an unknown name matched")
 	}
 	if calls != 1 {
 		t.Errorf("an unknown name asked a real identity's verifier (%d calls in all, want 1)", calls)
 	}
-	if len(slept) != 1 || slept[0] < time.Millisecond {
+	if len(slept) != 1 || slept[0] != s.refusals.floor() || slept[0]-padded[0] < time.Millisecond {
 		t.Errorf("an unknown name did not spend the known refusal's time: %v", slept)
 	}
 }

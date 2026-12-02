@@ -40,6 +40,7 @@ func TestAnUnverifiedEmailNamesNobody(t *testing.T) {
 oidc {
   issuer    = %q
   audience  = "fileshare"
+  client_id  = "app"
   trust_all = true
   %s
 }

@@ -12,7 +12,7 @@ import "testing"
 // trusted_proxies would make the throttle count the proxy as the client.
 func TestServeOneServesTheS3Block(t *testing.T) {
 	dir := t.TempDir()
-	top := "oidc {\n  issuer   = \"https://idp.example\"\n  audience = \"fileshare\"\n}\n"
+	top := "oidc {\n  issuer   = \"https://idp.example\"\n  audience = \"fileshare\"\n  client_id = \"app\"\n}\n"
 	b := serveOneBlock(t, dir, "s3", top, "trusted_proxies = [\"127.0.0.1\"]\n  static_keys = false\n  sts = true")
 	if len(b.proxies) != 1 {
 		t.Errorf("s3 trusted_proxies dropped: %+v", b)

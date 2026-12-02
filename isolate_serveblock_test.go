@@ -17,6 +17,18 @@ import (
 
 func boolp(b bool) *bool { return &b }
 
+// needProtocols skips a test whose protocols this build leaves out (the no*
+// build tags): a serve block for one the binary does not have is refused
+// before a child could be asked about it.
+func needProtocols(t *testing.T, names ...string) {
+	t.Helper()
+	for _, n := range names {
+		if protocolByName(n) == nil {
+			t.Skipf("this build has no %s", n)
+		}
+	}
+}
+
 // A child serves the PARENT's validated serve block, whole: only the address
 // is the listener the parent bound. One case per protocol, each naming the
 // security fields that block carries.
@@ -93,6 +105,7 @@ func TestIsolatedChildRefusesAWrongServeBlock(t *testing.T) {
 
 // With no protocol serving a share there is nothing to run.
 func TestIsolatedParentRefusesWhenNothingServesAShare(t *testing.T) {
+	needProtocols(t, "webdav", "nfs")
 	cfg := &config{
 		Shares: []shareBlock{{Name: "only-nfs", Protocols: []string{"nfs"}}},
 		Serves: []serveBlock{{Protocol: "webdav", Addr: "127.0.0.1:0"}},
@@ -114,6 +127,7 @@ func TestIsolatedParentRefusesWhenNothingServesAShare(t *testing.T) {
 
 // A protocol with no share gets no process and is said to; the others run.
 func TestIsolatedParentSkipsAProtocolWithNoShares(t *testing.T) {
+	needProtocols(t, "webdav", "nfs")
 	cfg := &config{
 		Shares: []shareBlock{{Name: "only-nfs", Protocols: []string{"nfs"}}},
 		Serves: []serveBlock{{Protocol: "webdav", Addr: "127.0.0.1:0"}, {Protocol: "nfs", Addr: "127.0.0.1:0"}},
@@ -138,6 +152,7 @@ func TestIsolatedParentSkipsAProtocolWithNoShares(t *testing.T) {
 // An ssf block is refused with --isolate, in the parent and in a child: one
 // stream has one consumer.
 func TestIsolateRefusesSSF(t *testing.T) {
+	needProtocols(t, "webdav")
 	cfg := &config{SSF: &ssfBlock{}, Shares: []shareBlock{{Name: "t"}}, Serves: []serveBlock{{Protocol: "webdav", Addr: "127.0.0.1:0"}}}
 	childExe = func() (string, error) { return "/nonexistent/never-run", nil }
 	t.Cleanup(func() { childExe = os.Executable })
@@ -151,6 +166,7 @@ func TestIsolateRefusesSSF(t *testing.T) {
 // A child refuses an ssf block and a share list that names nothing the
 // configuration has, before it opens anything.
 func TestServeOneRefusesSSFAndAnEmptyShareList(t *testing.T) {
+	needProtocols(t, "webdav")
 	dir := t.TempDir()
 	serve := "serve \"webdav\" {\n  addr = \"127.0.0.1:0\"\n  plaintext = true\n}\n"
 	share := "share \"t\" {\n  directory = \"" + hclPath(dir) + "\"\n}\n"
@@ -192,45 +208,46 @@ func TestServeOneServesTheParentsBlock(t *testing.T) {
 				t.Errorf("nfs tls or client CA dropped: %+v", b)
 			}
 		}},
-		{"smb", "require_signing = true\n  require_encryption = true", func(t *testing.T, b serveBlock) {
-			if b.RequireSigning == nil || !*b.RequireSigning || b.RequireEncryption == nil || !*b.RequireEncryption {
-				t.Errorf("smb signing/encryption dropped: %+v", b)
-			}
-		}},
-		{"s3", `trusted_proxies = ["127.0.0.1"]`, func(t *testing.T, b serveBlock) {
-			if len(b.proxies) != 1 {
-				t.Errorf("s3 trusted_proxies dropped: the throttle would count the proxy as the client: %+v", b)
-			}
-		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			needProtocols(t, tc.name)
 			tlsBlock := ""
 			if strings.Contains(tc.block, "tls = true") {
 				tlsBlock = fmt.Sprintf("tls {\n  cert_file = %q\n  key_file = %q\n}\n", hclPath(p.certFile), hclPath(p.keyFile))
 			}
-			cfgPath := write(t, dir, tc.name+".hcl", fmt.Sprintf("share \"t\" {\n  directory = %q\n}\n%sserve %q {\n  addr = \"127.0.0.1:0\"\n  %s\n}\n",
-				hclPath(dir), tlsBlock, tc.name, tc.block))
-			var got *config
-			stop := errors.New("stop before serving")
-			childConfigured = func(c *config) error { got = c; return stop }
-			t.Cleanup(func() { childConfigured = func(*config) error { return nil } })
-			root := newRootCmd()
-			root.SetArgs([]string{"--config", cfgPath, "serve-one", "--protocol", tc.name, "--addr", "127.0.0.1:1", "--serve-index", "0", "--share-only", "t"})
-			root.SetOut(io.Discard)
-			root.SetErr(io.Discard)
-			if err := root.Execute(); !errors.Is(err, stop) {
-				t.Fatalf("serve-one: %v", err)
-			}
-			if got == nil || len(got.Serves) != 1 || got.Serves[0].Addr != "127.0.0.1:1" {
-				t.Fatalf("the child's serve blocks: %+v", got)
-			}
-			tc.check(t, got.Serves[0])
+			tc.check(t, serveOneBlock(t, dir, tc.name, tlsBlock, tc.block))
 		})
 	}
 }
 
+// serveOneBlock runs `serve-one` for one protocol over a configuration made of
+// a share, the given top-level blocks and one serve block, and returns the serve
+// block the child is about to serve (seen through the childConfigured seam, so
+// nothing is opened).
+func serveOneBlock(t *testing.T, dir, protocol, top, block string) serveBlock {
+	t.Helper()
+	cfgPath := write(t, dir, protocol+".hcl", fmt.Sprintf("share \"t\" {\n  directory = %q\n}\n%sserve %q {\n  addr = \"127.0.0.1:0\"\n  %s\n}\n",
+		hclPath(dir), top, protocol, block))
+	var got *config
+	stop := errors.New("stop before serving")
+	childConfigured = func(c *config) error { got = c; return stop }
+	t.Cleanup(func() { childConfigured = func(*config) error { return nil } })
+	root := newRootCmd()
+	root.SetArgs([]string{"--config", cfgPath, "serve-one", "--protocol", protocol, "--addr", "127.0.0.1:1", "--serve-index", "0", "--share-only", "t"})
+	root.SetOut(io.Discard)
+	root.SetErr(io.Discard)
+	if err := root.Execute(); !errors.Is(err, stop) {
+		t.Fatalf("serve-one: %v", err)
+	}
+	if got == nil || len(got.Serves) != 1 || got.Serves[0].Addr != "127.0.0.1:1" {
+		t.Fatalf("the child's serve blocks: %+v", got)
+	}
+	return got.Serves[0]
+}
+
 // A child told to serve a block the configuration does not have refuses.
 func TestServeOneRefusesAMissingServeBlock(t *testing.T) {
+	needProtocols(t, "webdav")
 	dir := t.TempDir()
 	cfgPath := write(t, dir, "c.hcl", "share \"t\" {\n  directory = \""+hclPath(dir)+"\"\n}\nserve \"webdav\" {\n  addr = \"127.0.0.1:0\"\n  plaintext = true\n}\n")
 	root := newRootCmd()
@@ -245,6 +262,7 @@ func TestServeOneRefusesAMissingServeBlock(t *testing.T) {
 
 // And a child started without --share-only refuses, whoever started it.
 func TestServeOneRequiresShareOnly(t *testing.T) {
+	needProtocols(t, "webdav")
 	dir := t.TempDir()
 	cfgPath := write(t, dir, "c.hcl", "share \"t\" {\n  directory = \""+hclPath(dir)+"\"\n}\nserve \"webdav\" {\n  addr = \"127.0.0.1:0\"\n  plaintext = true\n}\n")
 	root := newRootCmd()

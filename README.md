@@ -1604,6 +1604,61 @@ and `ReadWritePaths=` keeps a ZFS volume mounted after the server started
 visible — mounts propagate into the server's namespace, not out of it. (Not
 exercised in CI: the end-to-end job runs both processes under sudo.)
 
+## Running in an LXC container
+
+Written from a code review (code, and `lxc.container.conf(5)`,
+`user_namespaces(7)`, `zfs-zone(8)`), **not from a run**: CI does not test
+fileshare in a container. Items marked *expected* are inferences.
+
+| Configuration | Verdict |
+|---|---|
+| Unprivileged LXC, ZFS dataset bind-mounted from the host, a plain `directory` share | works |
+| Privileged LXC, the same bind mount | works (no uid shifting, weaker isolation) |
+| Dataset delegated into the container, with the zfs provisioner inside | untested, probably blocked unprivileged: run the provisioner on the host and `fileshare serve` in the container |
+
+Why a bind-mounted directory needs nothing special: NFS is served in userspace
+on port 2049 (no capability); MOUNT and NFS share that port, and there is no
+rpcbind, no port 111 and no NLM; a plain directory share uses no xattrs, ACLs,
+inotify, `mknod` or `O_DIRECT`; NFS file handles come from the path, not the
+inode, so a bind mount is fine.
+
+Client mount (no portmapper, no lock manager):
+
+```sh
+mount -t nfs -o vers=3,tcp,port=2049,mountport=2049,nolock container:/share /mnt/share
+```
+
+**Ownership is the one requirement.** Every NFS operation runs as the single uid
+of `fileshare serve`; the uid in a client's AUTH_SYS credential is ignored. In an
+unprivileged container, files owned by an unmapped host uid show as 65534 and
+writes fail with `EACCES`. Either `chown -R` the dataset on the host to
+`100000 + <service uid in the container>`, or pass the uid through with
+`lxc.idmap` (here uid and gid 1000), in the container's configuration:
+
+```
+lxc.mount.entry = /tank/share srv/share none bind,create=dir 0 0
+lxc.idmap = u 0 100000 1000
+lxc.idmap = g 0 100000 1000
+lxc.idmap = u 1000 1000 1
+lxc.idmap = g 1000 1000 1
+lxc.idmap = u 1001 101001 64535
+lxc.idmap = g 1001 101001 64535
+```
+
+The host needs `root:1000:1` in `/etc/subuid` and `/etc/subgid`. Run
+`fileshare serve` in the container as a non-root user owning the tree (the
+refusal to run as root applies to provisioned volumes only).
+
+The provisioner opens `/dev/zfs`, creates datasets with a `refquota` and calls
+`mount(2)`; inside a user namespace that needs a delegated dataset
+(`zoned=on`, `zfs zone`), and `zfs-zone(8)` says the quota property cannot be
+changed from within a user namespace. Untested: keep it on the host. Its
+`client_uid` is then the host-side uid (101000 in the example above) -
+*expected*, since `SO_PEERCRED` translates across namespaces; not verified.
+
+Current limits: NFS clients see every file as uid/gid 0, and a client `chown`
+fails with `EPERM`.
+
 ## Health and metrics
 
 ```hcl
@@ -2224,6 +2279,34 @@ The remedy for a large file on such a share is a driver that implements
 `Opener`, which is read by range. The compressed (LZNT1) streams of a real NTFS
 volume are the one case that is still read whole, once, on the first read,
 within the driver's data ceiling.
+
+## NFS: parallelism
+
+Client, on Linux:
+
+```sh
+mount -t nfs -o vers=3,tcp,port=2049,mountport=2049,nolock,nconnect=8,rsize=1048576,wsize=1048576 \
+  host:/share /mnt/share
+```
+
+`nconnect=N` opens N TCP connections (Linux allows at most 16). 1 MiB is the
+server's READ maximum and the Linux default `rsize`/`wsize`. The test harness
+compares `nconnect=1`, `4` and `8`:
+
+```sh
+FILESHARE_THROUGHPUT_MIB=256 go test -run TestThroughputAgainstTheHost -v
+```
+
+Server: the NFS library allows 32 calls in flight per connection, 128 across the
+whole server and 1024 connections, so 128 / 32 = 4 connections already fill the
+server-wide budget. `nconnect` beyond 4 helps only while other clients are idle;
+several clients with `nconnect=8` share the same 128. These limits are **not
+configurable from fileshare today**.
+
+Which shares overlap calls: host directory shares are exported with concurrent
+path operations, so READs and WRITEs run in parallel. Disk-image shares (ext4,
+btrfs, ... drivers) are serialised by one lock (see "One image, several
+protocols, one lock"), so parallelism does not help them.
 
 ## Verified
 

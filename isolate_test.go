@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -197,6 +198,19 @@ serve %q { addr = "127.0.0.1:0" }
 
 	childExe = func() (string, error) { return exe, nil }
 	t.Cleanup(func() { childExe = os.Executable })
+
+	// A SIGHUP that arrives while the children are still starting must not end
+	// the parent (its default action) and leave them unsupervised: it is sent
+	// from the start-up itself, and the run below goes on as if nothing came.
+	var early sync.Once
+	isolateAfterStart = func() {
+		early.Do(func() {
+			if err := hangUpSelf(); err != nil {
+				t.Error(err)
+			}
+		})
+	}
+	t.Cleanup(func() { isolateAfterStart = func() {} })
 
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)

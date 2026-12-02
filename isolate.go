@@ -13,6 +13,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/spf13/cobra"
 )
@@ -97,6 +98,14 @@ var childExe = os.Executable
 //
 // The parent binds so that a privileged port works with children that are not
 // privileged -- and so that a child that dies cannot take the port with it.
+// isolateSettle is how long after the last child started the parent waits
+// before it forwards a SIGHUP; isolateAfterStart runs after each child starts
+// (a test sends a signal from it).
+var (
+	isolateSettle     = time.Second
+	isolateAfterStart = func() {}
+)
+
 func runIsolated(ctx context.Context, cfg *config, out *os.File, files []string) error {
 	if cfg.SSF != nil {
 		return errors.New(errIsolateSSF)
@@ -105,6 +114,14 @@ func runIsolated(ctx context.Context, cfg *config, out *os.File, files []string)
 	if err != nil {
 		return fmt.Errorf("finding this program: %w", err)
 	}
+
+	// SIGHUP is the reload signal and its default action is to end the process:
+	// the parent takes it from its first instruction, so one that arrives while
+	// the children start cannot kill the parent and leave them unsupervised. It
+	// is held (one is kept) and handed on once the children are up.
+	stopHup := make(chan struct{})
+	defer close(stopHup)
+	hup := hangups(stopHup)
 
 	type child struct {
 		p   *protocol
@@ -163,6 +180,7 @@ func runIsolated(ctx context.Context, cfg *config, out *os.File, files []string)
 		fmt.Fprintf(out, "%-6s on %s — process %d, serving %s\n",
 			b.Protocol, ln.Addr(), cmd.Process.Pid, list(sharesForChild(cfg, p)))
 		children = append(children, child{p, cmd, ln})
+		isolateAfterStart()
 	}
 
 	if len(children) == 0 {
@@ -185,15 +203,17 @@ func runIsolated(ctx context.Context, cfg *config, out *os.File, files []string)
 			done <- fmt.Errorf("%s stopped", c.p.name)
 		}(c)
 	}
-	// SIGHUP is the reload signal and its default action is to end the process:
-	// the parent takes it and hands it on, so each child reads its directory
-	// again as a server run without --isolate does.
-	stopHup := make(chan struct{})
-	defer close(stopHup)
-	hup := hangups(stopHup)
+	// The parent hands SIGHUP on, so each child reads its directory again as a
+	// server run without --isolate does. A child installs its own handler a few
+	// instructions after it starts, and until then the signal would end it: none
+	// is forwarded before the children have had isolateSettle to get there.
+	var settled <-chan time.Time = time.After(isolateSettle)
+	var reload <-chan struct{}
 	for {
 		select {
-		case <-hup:
+		case <-settled:
+			settled, reload = nil, hup
+		case <-reload:
 			for _, c := range children {
 				signalReload(c.cmd.Process)
 			}

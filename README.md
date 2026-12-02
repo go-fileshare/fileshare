@@ -1116,7 +1116,8 @@ from it and why.
 
 Each child runs as the server does, over the listener the parent bound: its own
 TLS generation and panic recovery, the directory read again on `reload` and
-SIGHUP, and the CRL and KRL refresh. A protocol that no share is served over
+SIGHUP (the parent takes it and passes it to each child), and the CRL and KRL
+refresh. A protocol that no share is served over
 gets no process: it is announced as `NOTHING` and skipped, and the others run;
 the server stops only when no protocol serves anything. An `ssf` block is
 refused with `--isolate`: a shared-signals stream has one consumer, and a

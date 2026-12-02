@@ -225,6 +225,38 @@ serve %q { addr = "127.0.0.1:0" }
 	// own accept loop, because the parent opened no image at all.
 	waitFor(t, addr)
 
+	// SIGHUP is the reload signal: the parent must outlive it (its default
+	// action ends a process) and hand it to the children, who reload instead of
+	// dying. A parent that stopped, or a child that was killed, would end the
+	// run and put an error on done.
+	if runtime.GOOS != "windows" {
+		// The child has announced itself (a second line for the protocol, after
+		// the parent's) once it is past its start-up; the pause lets it install
+		// its own handler, which comes a few instructions later.
+		for end := time.Now().Add(20 * time.Second); time.Now().Before(end); time.Sleep(50 * time.Millisecond) {
+			b, _ := os.ReadFile(out.Name())
+			lines := 0
+			for _, l := range strings.Split(string(b), "\n") {
+				if f := strings.Fields(l); len(f) > 0 && f[0] == auth.name {
+					lines++
+				}
+			}
+			if lines >= 2 {
+				break
+			}
+		}
+		time.Sleep(500 * time.Millisecond)
+		if err := hangUpSelf(); err != nil {
+			t.Fatal(err)
+		}
+		select {
+		case err := <-done:
+			t.Fatalf("SIGHUP stopped the parent: %v", err)
+		case <-time.After(1500 * time.Millisecond):
+		}
+		waitFor(t, addr)
+	}
+
 	cancel()
 	select {
 	case err := <-done:

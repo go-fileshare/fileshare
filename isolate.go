@@ -185,15 +185,27 @@ func runIsolated(ctx context.Context, cfg *config, out *os.File, files []string)
 			done <- fmt.Errorf("%s stopped", c.p.name)
 		}(c)
 	}
-	select {
-	case <-ctx.Done():
-		stopAll()
-		wg.Wait()
-		return nil
-	case err := <-done:
-		stopAll()
-		wg.Wait()
-		return err
+	// SIGHUP is the reload signal and its default action is to end the process:
+	// the parent takes it and hands it on, so each child reads its directory
+	// again as a server run without --isolate does.
+	stopHup := make(chan struct{})
+	defer close(stopHup)
+	hup := hangups(stopHup)
+	for {
+		select {
+		case <-hup:
+			for _, c := range children {
+				signalReload(c.cmd.Process)
+			}
+		case <-ctx.Done():
+			stopAll()
+			wg.Wait()
+			return nil
+		case err := <-done:
+			stopAll()
+			wg.Wait()
+			return err
+		}
 	}
 }
 
@@ -241,6 +253,13 @@ func newServeOneCmd(o *options) *cobra.Command {
 		SilenceUsage:  true,
 		SilenceErrors: true,
 		RunE: func(cmd *cobra.Command, _ []string) error {
+			// The parent forwards SIGHUP as soon as it has started this process,
+			// which may be before the server below listens for it: take the
+			// signal from the first instruction, or its default action would end
+			// the child and with it the whole run.
+			stopEarly := make(chan struct{})
+			defer close(stopEarly)
+			hangups(stopEarly)
 			p := protocolByName(protocolName)
 			if p == nil {
 				return fmt.Errorf("this binary has no %q protocol", protocolName)

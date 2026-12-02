@@ -165,3 +165,29 @@ func TestUnknownNameSpendsTheFirstSourcesTime(t *testing.T) {
 		t.Errorf("without an order: %q, want ldap", got)
 	}
 }
+
+// A full table looks at a few entries to choose whom to forget, not at all of
+// them: the least-failing key of the whole table is the victim only now and then.
+func TestEvictionLooksAtAFewEntriesOnly(t *testing.T) {
+	now := time.Unix(1e9, 0)
+	const keys, trials = 200, 20
+	wholeTable := 0
+	for range trials {
+		tb := newFailTable(func() time.Time { return now }, 1<<30, keys)
+		for i := 0; i < keys; i++ {
+			for j := 0; j <= i; j++ {
+				tb.add(fmt.Sprintf("k%d", i))
+			}
+		}
+		tb.add("new")
+		if _, held := tb.cur["k0"]; !held {
+			wholeTable++
+		}
+		if tb.count("new") != 1 || len(tb.cur) != keys {
+			t.Fatalf("new key counted %d, table holds %d keys", tb.count("new"), len(tb.cur))
+		}
+	}
+	if wholeTable > trials/2 {
+		t.Errorf("the least-failing of the whole table went %d times in %d: the sample is not bounded", wholeTable, trials)
+	}
+}

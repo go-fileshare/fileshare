@@ -195,9 +195,9 @@ func TestAdminOverHTTPSAcceptsJWTTypedAccessTokensOnOptIn(t *testing.T) {
 		// says it is not an access token.
 		{"a token typed JWT with no scope", a.joseSign(t, claims(nil)), connect.CodeUnauthenticated},
 		{"a token addressed to the login client too", a.joseSign(t, claims(map[string]any{"scope": "openid", "aud": []string{"fileshare-a", "spa"}})), connect.CodeUnauthenticated},
-		{"an ID token with a nonce", a.joseSign(t, claims(map[string]any{"nonce": "n-0S6"})), connect.CodeUnauthenticated},
-		{"an ID token with an at_hash", a.joseSign(t, claims(map[string]any{"at_hash": "77QmUPtjPfzWtF2AnpK9RQ"})), connect.CodeUnauthenticated},
-		{"an ID token with a c_hash", a.joseSign(t, claims(map[string]any{"c_hash": "LDktKdoQak3Pk0cnXxCltA"})), connect.CodeUnauthenticated},
+		{"an ID token with a nonce", a.joseSign(t, claims(map[string]any{"scope": "admin", "nonce": "n-0S6"})), connect.CodeUnauthenticated},
+		{"an ID token with an at_hash", a.joseSign(t, claims(map[string]any{"scope": "admin", "at_hash": "77QmUPtjPfzWtF2AnpK9RQ"})), connect.CodeUnauthenticated},
+		{"an ID token with a c_hash", a.joseSign(t, claims(map[string]any{"scope": "admin", "c_hash": "LDktKdoQak3Pk0cnXxCltA"})), connect.CodeUnauthenticated},
 	} {
 		_, err := c.ListShares(bearerCtx(tc.token), &adminv1.ListSharesRequest{})
 		if got := connect.CodeOf(err); (tc.want == 0 && err != nil) || (tc.want != 0 && got != tc.want) {

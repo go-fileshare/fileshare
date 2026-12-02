@@ -92,13 +92,23 @@ func TestIsolatedChildKeepsEverySecurityField(t *testing.T) {
 
 func TestIsolatedChildRefusesAWrongServeBlock(t *testing.T) {
 	serves := []serveBlock{{Protocol: "smb"}}
-	if _, err := childServeBlocks(serves, "webdav", ":1", -1); err == nil {
+	// The refusal is an error, never a crash: a bad index must not be indexed.
+	refused := func(protocol string, index int) (refused bool) {
+		defer func() {
+			if r := recover(); r != nil {
+				t.Errorf("%s at index %d crashed instead of being refused: %v", protocol, index, r)
+			}
+		}()
+		_, err := childServeBlocks(serves, protocol, ":1", index)
+		return err != nil
+	}
+	if !refused("webdav", -1) {
 		t.Error("a protocol the configuration does not serve was accepted")
 	}
-	if _, err := childServeBlocks(serves, "smb", ":1", 3); err == nil {
+	if !refused("smb", 3) {
 		t.Error("an index out of range was accepted")
 	}
-	if _, err := childServeBlocks(serves, "webdav", ":1", 0); err == nil {
+	if !refused("webdav", 0) {
 		t.Error("an index naming another protocol was accepted")
 	}
 }

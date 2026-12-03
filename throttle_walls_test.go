@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
@@ -172,6 +173,7 @@ func TestAFullHouseRefusesFailuresNeverSkipsTheWait(t *testing.T) {
 	for i := 0; i < basicDelayFree+1; i++ {
 		th.fail(fmt.Sprintf("192.0.%d.1", i), "alice")
 	}
+	th.pending = map[string]int{}
 	th.waiting.Store(basicDelayHolders)
 	if th.failed(context.Background(), "198.51.100.1", "alice") || len(slept) != 0 {
 		t.Errorf("a failure past the house was answered: waits %v", slept)
@@ -189,6 +191,30 @@ func TestAFullHouseRefusesFailuresNeverSkipsTheWait(t *testing.T) {
 	}
 	if th.waiting.Load() != 0 || th.pending["alice"] != basicDelayPerName {
 		t.Errorf("places leaked: waiting %d, pending %v", th.waiting.Load(), th.pending)
+	}
+}
+
+// Places are counted per name and given back one at a time; a long name is
+// cut to the same key whatever follows the cut.
+func TestPlacesAreGivenBackOneByOne(t *testing.T) {
+	th := newAuthThrottle(time.Now)
+	if !th.hold("a") || !th.hold("a") || th.pending["a"] != 2 || th.waiting.Load() != 2 {
+		t.Fatalf("two holds: pending %v waiting %d", th.pending, th.waiting.Load())
+	}
+	th.release("a")
+	if th.pending["a"] != 1 || th.waiting.Load() != 1 {
+		t.Errorf("one release: pending %v waiting %d", th.pending, th.waiting.Load())
+	}
+	th.release("a")
+	if _, there := th.pending["a"]; there || th.waiting.Load() != 0 {
+		t.Errorf("both released: pending %v waiting %d", th.pending, th.waiting.Load())
+	}
+	long := strings.Repeat("x", basicNameMax)
+	if nameKey(long+"yz") != long || nameKey("ABC") != "abc" || nameKey(long) != long {
+		t.Error("nameKey does not cut at basicNameMax and fold case")
+	}
+	if len(nameKey(long+"y")) != basicNameMax {
+		t.Error("a name one past the limit was not cut")
 	}
 }
 

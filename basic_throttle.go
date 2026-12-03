@@ -145,6 +145,8 @@ func newAuthThrottle(now func() time.Time) *authThrottle {
 		pair: newFailTable(now, basicFailsPerPair, basicTable),
 		net:  newFailTable(now, basicFailsPerNet, basicTable),
 		name: newFailTable(now, 0, basicTable),
+
+		pending: map[string]int{},
 	}
 }
 
@@ -226,9 +228,6 @@ func (t *authThrottle) hold(key string) bool {
 		t.waiting.Add(-1)
 		return false
 	}
-	if t.pending == nil {
-		t.pending = map[string]int{}
-	}
 	t.pending[key]++
 	return true
 }
@@ -236,7 +235,9 @@ func (t *authThrottle) hold(key string) bool {
 func (t *authThrottle) release(key string) {
 	t.pmu.Lock()
 	defer t.pmu.Unlock()
-	if t.pending[key]--; t.pending[key] <= 0 {
+	if n := t.pending[key]; n > 1 {
+		t.pending[key] = n - 1
+	} else {
 		delete(t.pending, key)
 	}
 	t.waiting.Add(-1)

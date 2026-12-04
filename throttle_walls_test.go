@@ -104,21 +104,22 @@ func TestANameBeingGuessedIsDelayedNotRefused(t *testing.T) {
 	for i := 0; i < basicDelayFree-1; i++ {
 		th.fail(fmt.Sprintf("192.0.%d.1", i), "Alice")
 	}
-	if !th.failed(context.Background(), "198.51.100.1", "alice") || len(slept) != 0 {
+	if refused, _ := th.turn(context.Background(), "198.51.100.1", "alice"); refused || len(slept) != 0 {
 		t.Fatalf("within the free failures: delays %v", slept)
 	}
+	th.fail("192.0.99.1", "Alice")
 	// Strangers' failures as alice: another source is not refused, and its
 	// failure now waits.
 	if th.blocked("198.51.100.77", "ALICE") {
 		t.Fatal("a name that is being guessed was refused to somebody else")
 	}
-	if !th.failed(context.Background(), "198.51.100.2", "ALICE") {
-		t.Fatal("a failure within the house was refused")
+	if refused, _ := th.turn(context.Background(), "198.51.100.2", "ALICE"); refused {
+		t.Fatal("an attempt within the house was refused")
 	}
 	if len(slept) != 1 || slept[0] != 200*time.Millisecond {
 		t.Errorf("delays = %v, want one of 200ms", slept)
 	}
-	if !th.failed(context.Background(), "198.51.100.3", "bob") || len(slept) != 1 {
+	if refused, _ := th.turn(context.Background(), "198.51.100.3", "bob"); refused || len(slept) != 1 {
 		t.Errorf("another name was delayed: %v", slept)
 	}
 }
@@ -209,23 +210,101 @@ func TestASourceNotKnownWaitsWhateverThePasswordIs(t *testing.T) {
 	}
 }
 
-// A full house never refuses a right password: a stranger who has it waits the
-// delay all the same, without a place, and is served; so nobody can lock a
-// person out by filling the places. A wrong password is still refused.
-func TestAFullHouseNeverRefusesARightPassword(t *testing.T) {
+// A full house is no oracle: a right and a wrong password from strangers wait
+// the same delay, without a place, and only then are told apart (200 and 401);
+// neither is refused, and neither takes or leaks a place.
+func TestAFullHouseIsNotAPasswordOracle(t *testing.T) {
 	th, login, slept := aliceServer(t)
 	th.waiting.Store(basicDelayHolders)
-	if c := login("198.51.100.8", "right", false); c != http.StatusOK || len(*slept) != 1 {
-		t.Errorf("a stranger past the house: %d, waits %v, want 200 after one wait", c, *slept)
+	if c := login("198.51.100.9", "wrong", false); c != http.StatusUnauthorized || len(*slept) != 1 {
+		t.Fatalf("a wrong password past the house: %d, waits %v, want 401 after one wait", c, *slept)
+	}
+	if c := login("198.51.100.8", "right", false); c != http.StatusOK || len(*slept) != 2 || (*slept)[0] != (*slept)[1] {
+		t.Errorf("a right password past the house: %d, waits %v, want 200 after the same wait", c, *slept)
 	}
 	if !th.known("198.51.100.8", "alice") {
 		t.Error("a served login did not make its source known")
 	}
-	if th.waiting.Load() != basicDelayHolders {
-		t.Errorf("waiting = %d: the stranger took or leaked a place", th.waiting.Load())
+	if th.waiting.Load() != basicDelayHolders || th.loose != 0 || len(th.wsrc)+len(th.wpair)+len(th.wnet) != 0 {
+		t.Errorf("leaked: waiting %d, loose %d, counters %v %v %v", th.waiting.Load(), th.loose, th.wsrc, th.wpair, th.wnet)
 	}
-	if c := login("198.51.100.9", "wrong", false); c != http.StatusTooManyRequests {
-		t.Errorf("a wrong password past the house: %d, want 429", c)
+}
+
+// Over a bound on waiters an attempt is refused with 429 BEFORE its password is
+// looked at, so the refusal is the same for a right and a wrong one and nobody
+// waits for it.
+func TestWaiterBoundsRefuseWithoutLookingAtThePassword(t *testing.T) {
+	cases := []struct {
+		name string
+		fill func(th *authThrottle)
+	}{
+		{"address", func(th *authThrottle) { th.wsrc["198.51.100.1"] = basicWaitersPerSource }},
+		{"pair", func(th *authThrottle) { th.wpair[pairKey("198.51.100.1", "alice")] = basicWaitersPerPair }},
+		{"range", func(th *authThrottle) { th.wnet[networkOf("198.51.100.1")] = basicWaitersPerNet }},
+		{"global", func(th *authThrottle) { th.waiting.Store(basicDelayHolders); th.loose = basicWaitersLoose }},
+	}
+	for _, c := range cases {
+		for _, pw := range []string{"right", "wrong"} {
+			th, login, slept := aliceServer(t)
+			c.fill(th)
+			if got := login("198.51.100.1", pw, false); got != http.StatusTooManyRequests || len(*slept) != 0 {
+				t.Errorf("%s bound, %s password: %d, waits %v, want 429 and no wait", c.name, pw, got, *slept)
+			}
+			if th.known("198.51.100.1", "alice") || th.src.count("198.51.100.1") != 0 {
+				t.Errorf("%s bound, %s password: a refused attempt left a trace", c.name, pw)
+			}
+		}
+	}
+}
+
+// Below its bounds an attempt without a place is let in and counted, and the
+// counts come back when it ends.
+func TestAdmitCountsAndGivesBack(t *testing.T) {
+	th := newAuthThrottle(time.Now)
+	th.waiting.Store(basicDelayHolders)
+	release, ok := th.admit("198.51.100.1", "alice", "alice")
+	if !ok || th.loose != 1 || th.wsrc["198.51.100.1"] != 1 || th.wpair[pairKey("198.51.100.1", "alice")] != 1 || th.wnet["198.51.100.0/24"] != 1 {
+		t.Fatalf("admitted %v: loose %d, %v %v %v", ok, th.loose, th.wsrc, th.wpair, th.wnet)
+	}
+	release()
+	if th.loose != 0 || len(th.wsrc)+len(th.wpair)+len(th.wnet) != 0 || th.waiting.Load() != basicDelayHolders {
+		t.Errorf("not given back: loose %d, %v %v %v, waiting %d", th.loose, th.wsrc, th.wpair, th.wnet, th.waiting.Load())
+	}
+	th.waiting.Store(0)
+	release, ok = th.admit("198.51.100.1", "alice", "alice")
+	if !ok || th.loose != 0 || th.waiting.Load() != 1 || th.pending["alice"] != 1 {
+		t.Fatalf("a place was free but not taken: loose %d, waiting %d", th.loose, th.waiting.Load())
+	}
+	release()
+	if th.waiting.Load() != 0 || len(th.pending) != 0 {
+		t.Errorf("place not given back: waiting %d, pending %v", th.waiting.Load(), th.pending)
+	}
+}
+
+// A known source that logs in again is stamped: after more than seenKeep from
+// its first login, a full table does not evict it for a newcomer, while one
+// that never came back is replaced.
+func TestAKnownSourceInDailyUseSurvivesEviction(t *testing.T) {
+	now := time.Unix(1e9, 0)
+	th := newAuthThrottle(func() time.Time { return now })
+	// Every pair logs in at the start; only the daily one comes back, every 20 h.
+	for i := 0; i < basicTable; i++ {
+		th.remember(fmt.Sprintf("10.%d.%d.1", i/256, i%256), "alice")
+	}
+	daily := "10.0.0.1"
+	for day := 0; day < 3; day++ {
+		now = now.Add(20 * time.Hour)
+		th.touch(daily, "alice")
+	}
+	// 60 h in: everyone else has been silent past seenKeep.
+	for i := 0; i < 50; i++ {
+		th.remember(fmt.Sprintf("203.0.113.%d", i), "alice")
+	}
+	if !th.known(daily, "alice") {
+		t.Fatal("a source that logged in every 20 hours was evicted")
+	}
+	if len(th.seen) != basicTable {
+		t.Errorf("table size %d, want %d", len(th.seen), basicTable)
 	}
 }
 
@@ -280,9 +359,9 @@ func TestKnownSourcesAreBounded(t *testing.T) {
 	}
 }
 
-// A full house refuses a failure rather than letting it skip the wait, and so
-// does one name that already has its share waiting.
-func TestAFullHouseRefusesFailuresNeverSkipsTheWait(t *testing.T) {
+// A name that already has its share of places waiting still makes a newcomer
+// wait the same, without a place; another name is untouched.
+func TestANamesFullShareLeavesNewcomersWaitingWithoutAPlace(t *testing.T) {
 	now := time.Unix(1e9, 0)
 	th := newAuthThrottle(func() time.Time { return now })
 	var slept []time.Duration
@@ -291,24 +370,27 @@ func TestAFullHouseRefusesFailuresNeverSkipsTheWait(t *testing.T) {
 	for i := 0; i < basicDelayFree+1; i++ {
 		th.fail(fmt.Sprintf("192.0.%d.1", i), "alice")
 	}
+	th.pending["alice"] = basicDelayPerName
+	if refused, hungUp := th.turn(context.Background(), "198.51.100.1", "alice"); refused || hungUp || len(slept) != 1 {
+		t.Errorf("past the name's share: refused %v, waits %v", refused, slept)
+	}
+	if th.pending["alice"] != basicDelayPerName || th.waiting.Load() != 0 || th.loose != 0 {
+		t.Errorf("places leaked: waiting %d, pending %v, loose %d", th.waiting.Load(), th.pending, th.loose)
+	}
+	if refused, _ := th.turn(context.Background(), "198.51.100.1", "bob"); refused || len(slept) != 1 {
+		t.Errorf("another name was refused or delayed: %v", slept)
+	}
+	// A known source's wrong password never skips its wait while a place is
+	// free, and is never refused when none is.
 	th.pending = map[string]int{}
+	th.slowFailure(context.Background(), "alice")
+	if len(slept) != 2 {
+		t.Errorf("a known source's failure waited %v", slept)
+	}
 	th.waiting.Store(basicDelayHolders)
-	if th.failed(context.Background(), "198.51.100.1", "alice") || len(slept) != 0 {
-		t.Errorf("a failure past the house was answered: waits %v", slept)
-	}
-	if th.waiting.Load() != basicDelayHolders {
-		t.Errorf("waiting = %d, want %d", th.waiting.Load(), basicDelayHolders)
-	}
-	th.waiting.Store(0)
-	th.pending = map[string]int{"alice": basicDelayPerName}
-	if th.failed(context.Background(), "198.51.100.1", "alice") || len(slept) != 0 {
-		t.Errorf("a failure past the name's share was answered: waits %v", slept)
-	}
-	if !th.failed(context.Background(), "198.51.100.1", "bob") {
-		t.Error("another name was refused")
-	}
-	if th.waiting.Load() != 0 || th.pending["alice"] != basicDelayPerName {
-		t.Errorf("places leaked: waiting %d, pending %v", th.waiting.Load(), th.pending)
+	th.slowFailure(context.Background(), "alice")
+	if len(slept) != 2 {
+		t.Errorf("a known source's failure waited with no place: %v", slept)
 	}
 }
 

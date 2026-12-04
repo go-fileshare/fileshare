@@ -55,11 +55,20 @@ const (
 	// once; past them the answer waits 100 ms << (n - free), at most basicDelayMax.
 	basicDelayFree = 10
 	basicDelayMax  = 30 * time.Second
-	// basicDelayHolders bounds the failures waiting at once, basicDelayPerName
-	// those of one name. A failure that finds no place is refused (429), never
-	// answered at once: a full house must not turn the delay off.
+	// basicDelayHolders bounds the attempts holding a place while they wait,
+	// basicDelayPerName those of one name. An attempt that finds no place still
+	// waits the same delay, without one, and is only refused (429) when a bound
+	// below is over -- decided BEFORE its password is looked at, so that neither
+	// the status nor the timing of a full house depends on the password.
 	basicDelayHolders = 4096
 	basicDelayPerName = 64
+	// The attempts waiting at once, with or without a place, from one address,
+	// one (address, name) pair and one range; and in all those waiting without a
+	// place. Over one of them an attempt is refused with no password check.
+	basicWaitersPerSource = 8
+	basicWaitersPerPair   = 4
+	basicWaitersPerNet    = 32
+	basicWaitersLoose     = 256
 )
 
 // failTable counts failures per key in a sliding minute (two generations).
@@ -137,6 +146,10 @@ type authThrottle struct {
 	waiting atomic.Int64
 	pmu     sync.Mutex
 	pending map[string]int
+	// wsrc, wpair and wnet count the attempts waiting per address, pair and
+	// range; loose those waiting without a place. All under pmu.
+	wsrc, wpair, wnet map[string]int
+	loose             int
 	// seen holds the (source, name) pairs that have logged in successfully, and
 	// when they last did.
 	seen map[string]time.Time
@@ -155,6 +168,9 @@ func newAuthThrottle(now func() time.Time) *authThrottle {
 		name: newFailTable(now, 0, basicTable),
 
 		pending: map[string]int{},
+		wsrc:    map[string]int{},
+		wpair:   map[string]int{},
+		wnet:    map[string]int{},
 		seen:    map[string]time.Time{},
 		now:     now,
 	}
@@ -206,38 +222,97 @@ func delayFor(n int) time.Duration {
 	return min(basicDelayMax, 100*time.Millisecond<<shift)
 }
 
-// failed counts a wrong password and answers for it: a name that is being
-// guessed makes the answer to a FAILURE wait. A correct password never reaches
-// here, so it is never delayed. False is a refusal (429) to write: too many
-// failures of the name are already waiting, and a failure must not skip the
-// wait because the house is full.
-func (t *authThrottle) failed(ctx context.Context, src, name string) bool {
-	t.fail(src, name)
+// turn is the wait of an attempt from a source that has not logged in as this
+// name, taken BEFORE its password is looked at: what a failure of this name
+// would wait. Right or wrong, every such attempt waits the same, so neither the
+// speed of the answer nor the status tells a guesser anything. A full house
+// changes nothing for it: an attempt without a place waits the same, and only
+// a bound over (the waiters of the address, the pair, the range, or those
+// without a place) refuses it -- also with no password check, so a refusal never
+// depends on the password. hungUp says the request ended during the wait.
+func (t *authThrottle) turn(ctx context.Context, src, name string) (refused, hungUp bool) {
+	key := nameKey(name)
+	d := delayFor(t.name.count(key) + 1)
+	if d == 0 {
+		return false, false
+	}
+	release, ok := t.admit(src, name, key)
+	if !ok {
+		return true, false
+	}
+	defer release()
+	throttleSleep(ctx, d)
+	return false, ctx.Err() != nil
+}
+
+// admit lets one more attempt wait, or says that a bound is over. It takes a
+// place when the house has one, and counts the attempt against its address,
+// pair and range either way.
+func (t *authThrottle) admit(src, name, key string) (release func(), ok bool) {
+	pk, nk := pairKey(src, name), networkOf(src)
+	t.pmu.Lock()
+	defer t.pmu.Unlock()
+	if t.wsrc[src] >= basicWaitersPerSource || t.wpair[pk] >= basicWaitersPerPair || t.wnet[nk] >= basicWaitersPerNet {
+		return nil, false
+	}
+	placed := t.holdLocked(key)
+	if !placed {
+		if t.loose >= basicWaitersLoose {
+			return nil, false
+		}
+		t.loose++
+	}
+	t.wsrc[src]++
+	t.wpair[pk]++
+	t.wnet[nk]++
+	return func() {
+		t.pmu.Lock()
+		defer t.pmu.Unlock()
+		if placed {
+			t.releaseLocked(key)
+		} else {
+			t.loose--
+		}
+		dec(t.wsrc, src)
+		dec(t.wpair, pk)
+		dec(t.wnet, nk)
+	}, true
+}
+
+// dec takes one from a counter and forgets the key at zero.
+func dec(m map[string]int, k string) {
+	if n := m[k]; n > 1 {
+		m[k] = n - 1
+	} else {
+		delete(m, k)
+	}
+}
+
+// slowFailure makes a known source's wrong password wait as a failure of the
+// name does, when a place is free; it is never refused (a source that has logged
+// in as this name is not a stranger guessing it).
+func (t *authThrottle) slowFailure(ctx context.Context, name string) {
 	key := nameKey(name)
 	d := delayFor(t.name.count(key))
-	if d == 0 {
-		return true
-	}
-	if !t.hold(key) {
-		return false
+	if d == 0 || !t.hold(key) {
+		return
 	}
 	defer t.release(key)
 	throttleSleep(ctx, d)
-	return true
 }
 
-// hold takes a place among the failures waiting, in all and for this name.
+// hold takes a place among the attempts waiting, in all and for this name.
 func (t *authThrottle) hold(key string) bool {
-	if t.waiting.Add(1) > basicDelayHolders {
-		t.waiting.Add(-1)
-		return false
-	}
 	t.pmu.Lock()
 	defer t.pmu.Unlock()
-	if t.pending[key] >= basicDelayPerName {
-		t.waiting.Add(-1)
+	return t.holdLocked(key)
+}
+
+func (t *authThrottle) holdLocked(key string) bool {
+	if t.waiting.Load() >= basicDelayHolders || t.pending[key] >= basicDelayPerName {
 		return false
 	}
+	t.waiting.Add(1)
 	t.pending[key]++
 	return true
 }
@@ -245,11 +320,11 @@ func (t *authThrottle) hold(key string) bool {
 func (t *authThrottle) release(key string) {
 	t.pmu.Lock()
 	defer t.pmu.Unlock()
-	if n := t.pending[key]; n > 1 {
-		t.pending[key] = n - 1
-	} else {
-		delete(t.pending, key)
-	}
+	t.releaseLocked(key)
+}
+
+func (t *authThrottle) releaseLocked(key string) {
+	dec(t.pending, key)
 	t.waiting.Add(-1)
 }
 
@@ -305,50 +380,38 @@ func (s *server) basicLogin(w http.ResponseWriter, r *http.Request) (name string
 		refuseThrottled(w)
 		return name, false, true
 	}
-	// Verified first. A source that has logged in as this name before is
-	// answered at once, whatever strangers have failed as it. Any other source
-	// waits for its answer, right or wrong, so that the speed of an answer
-	// tells a guesser nothing and hanging up early gains nothing.
 	ctx := r.Context()
-	if s.matchesCtx(ctx, name, password) {
-		if t.known(src, name) {
+	// A source that has logged in as this name before keeps its own path: the
+	// password is verified at once, a right one is answered at once whatever
+	// strangers have failed as the name.
+	if t.known(src, name) {
+		if s.matchesCtx(ctx, name, password) {
+			t.touch(src, name)
 			return name, true, false
 		}
-		if !t.stranger(ctx, src, name) {
-			return name, false, false
-		}
-		t.remember(src, name)
-		return name, true, false
+		t.fail(src, name)
+		t.slowFailure(ctx, name)
+		return name, false, false
 	}
-	if !t.failed(ctx, src, name) {
+	// Any other source waits BEFORE its password is looked at, so the status and
+	// the timing of the answer depend on the password only after the same delay
+	// for right and wrong, full house or not. A client that hangs up first is
+	// counted as a failure, whatever its password was.
+	refused, hungUp := t.turn(ctx, src, name)
+	if refused {
 		refuseThrottled(w)
 		return name, false, true
 	}
-	return name, false, false
-}
-
-// stranger makes a right password from a source that has never logged in as
-// this name wait as long as a wrong one would, and counts a client that hangs
-// up first as a failure, so that neither the speed of the answer nor the count
-// left behind tells right from wrong. True means the password is accepted.
-// A right password is NEVER refused: when the places are full it waits all the
-// same, without taking one (the wait is bounded by basicDelayMax and by the
-// request), so strangers who fill the places cannot lock the person out. The
-// walls per source, pair and network still bound the guessing.
-func (t *authThrottle) stranger(ctx context.Context, src, name string) bool {
-	key := nameKey(name)
-	d := delayFor(t.name.count(key) + 1) // what a failure of this name would wait
-	if d > 0 {
-		if t.hold(key) {
-			defer t.release(key)
-		}
-		throttleSleep(ctx, d)
-	}
-	if ctx.Err() != nil {
+	if hungUp {
 		t.fail(src, name)
-		return false
+		return name, false, false
 	}
-	return true
+	if s.matchesCtx(ctx, name, password) {
+		t.remember(src, name)
+		return name, true, false
+	}
+	t.fail(src, name)
+	return name, false, false
 }
 
 // known says whether this source has logged in as this name before.
@@ -357,6 +420,17 @@ func (t *authThrottle) known(src, name string) bool {
 	defer t.pmu.Unlock()
 	_, ok := t.seen[pairKey(src, name)]
 	return ok
+}
+
+// touch notes that a known source has just logged in again, so that eviction,
+// which picks the least recently seen, keeps the ones in use.
+func (t *authThrottle) touch(src, name string) {
+	t.pmu.Lock()
+	defer t.pmu.Unlock()
+	k := pairKey(src, name)
+	if _, ok := t.seen[k]; ok {
+		t.seen[k] = t.now()
+	}
 }
 
 // remember keeps a source that has logged in as this name. A full table makes

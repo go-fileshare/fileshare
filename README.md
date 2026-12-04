@@ -1769,15 +1769,23 @@ delay only slows. On WebDAV Basic, a name that is being guessed from anywhere
 makes the answer to a WRONG password wait (none for 10 failures in a minute,
 then 200 ms doubling to 30 s), and nobody can lock a person out by failing as
 them. A source that has NEVER logged in as that name (this process remembers
-up to 10000 such pairs) waits the same time even with the RIGHT password, so a
-guesser gains nothing by hanging up early or by reading the speed of an answer;
-a source that has logged in as that name before is answered at once. That wait
-is bounded (at most 30 s) and a request that hangs up stops waiting. A WRONG
-password that finds the house full (at most 4096 waiting at once, 64 per name)
-is refused with `429`, never answered at once; a RIGHT one is never refused:
-it waits the same without a place and is served, so filling the places locks
-nobody out. A table of known sources that is full keeps the ones that logged
-in within the day and does not keep the newcomer. The padding of a failed login
+up to 10000 such pairs) waits the same time whatever the password, and the
+password is looked at only AFTER the wait: whether the house is full decides
+nothing about the answer, so a guesser gains nothing by hanging up early, by
+reading the speed of an answer or by filling the places (4096 waiting at once,
+64 per name; a request past them still waits the same, without a place). A
+source that has logged in as that name before is answered at once when right,
+and a wrong password from it waits when a place is free. That wait is bounded
+(at most 30 s) and a request that hangs up stops waiting. The waiters are
+bounded BEFORE the password is looked at: 8 per source address, 4 per
+(address, name) pair, 32 per /24 or /48 and 256 without a place in all; a
+request over one is refused with `429` whatever its password. This trades
+availability for confidentiality: a flood of waiters can make a stranger's
+right password get `429` too, but never tells it from a wrong one. Every
+successful login of a known source refreshes its stamp, and a full table of
+known sources makes room only by dropping the one least recently seen, and
+only if it has been silent for a day; otherwise it does not keep the newcomer.
+The padding of a failed login
 ends with the request and is capped at 5 s. S3 signature checks have no name
 wait, only the walls above. A table that fills makes room for a new source by
 dropping the least-failing entries it samples, so a flood of one-off sources

@@ -209,15 +209,43 @@ func TestASourceNotKnownWaitsWhateverThePasswordIs(t *testing.T) {
 	}
 }
 
-// A full house refuses a stranger's right password as it refuses a failure.
-func TestAFullHouseRefusesAStrangersRightPassword(t *testing.T) {
+// A full house never refuses a right password: a stranger who has it waits the
+// delay all the same, without a place, and is served; so nobody can lock a
+// person out by filling the places. A wrong password is still refused.
+func TestAFullHouseNeverRefusesARightPassword(t *testing.T) {
 	th, login, slept := aliceServer(t)
 	th.waiting.Store(basicDelayHolders)
-	if c := login("198.51.100.8", "right", false); c != http.StatusTooManyRequests || len(*slept) != 0 {
-		t.Errorf("a stranger past the house: %d, waits %v", c, *slept)
+	if c := login("198.51.100.8", "right", false); c != http.StatusOK || len(*slept) != 1 {
+		t.Errorf("a stranger past the house: %d, waits %v, want 200 after one wait", c, *slept)
 	}
-	if th.known("198.51.100.8", "alice") {
-		t.Error("a refused login made its source known")
+	if !th.known("198.51.100.8", "alice") {
+		t.Error("a served login did not make its source known")
+	}
+	if th.waiting.Load() != basicDelayHolders {
+		t.Errorf("waiting = %d: the stranger took or leaked a place", th.waiting.Load())
+	}
+	if c := login("198.51.100.9", "wrong", false); c != http.StatusTooManyRequests {
+		t.Errorf("a wrong password past the house: %d, want 429", c)
+	}
+}
+
+// A full table of known sources keeps the ones that logged in lately: a new
+// source is not kept in their place, but one silent for a day is replaced.
+func TestKnownSourcesAreNotFlushedByNewOnes(t *testing.T) {
+	now := time.Unix(1e9, 0)
+	th := newAuthThrottle(func() time.Time { return now })
+	for i := 0; i < basicTable; i++ {
+		th.remember(fmt.Sprintf("10.%d.%d.1", i/256, i%256), "alice")
+	}
+	now = now.Add(seenKeep - time.Second)
+	th.remember("203.0.113.1", "alice")
+	if th.known("203.0.113.1", "alice") || len(th.seen) != basicTable {
+		t.Errorf("a newcomer displaced a recent source: known %v, size %d", th.known("203.0.113.1", "alice"), len(th.seen))
+	}
+	now = now.Add(2 * time.Second)
+	th.remember("203.0.113.1", "alice")
+	if !th.known("203.0.113.1", "alice") || len(th.seen) != basicTable {
+		t.Errorf("a source silent for a day was not replaced: size %d", len(th.seen))
 	}
 }
 
@@ -321,6 +349,19 @@ func TestTheDelayEndsWithTheRequest(t *testing.T) {
 	}
 }
 
+// An unknown name's wait ends with the request, as a known name's pad does.
+func TestTheWaitOfAnUnknownNameEndsWithTheRequest(t *testing.T) {
+	s := &server{}
+	s.refusals.learn("slow", time.Hour)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	start := time.Now()
+	s.dummyVerify(ctx, "x")
+	if took := time.Since(start); took > refusalFloorMax/2 {
+		t.Errorf("a cancelled request was held %v by the dummy wait", took)
+	}
+}
+
 // A failed login takes the same whichever source holds the name: the slowest
 // refusal learned, and an unknown name spends exactly that.
 func TestEveryFailureTakesTheSlowestRefusal(t *testing.T) {
@@ -328,10 +369,10 @@ func TestEveryFailureTakesTheSlowestRefusal(t *testing.T) {
 	s.refusals.learn("the file", time.Millisecond)
 	s.refusals.learn("ldap", 90*time.Millisecond)
 	var slept []time.Duration
-	dummySleep = func(d time.Duration) { slept = append(slept, d) }
-	t.Cleanup(func() { dummySleep = time.Sleep })
+	dummySleep = func(_ context.Context, d time.Duration) { slept = append(slept, d) }
+	t.Cleanup(func() { dummySleep = realThrottleSleep })
 	for i := 0; i < 50; i++ {
-		s.dummyVerify("x")
+		s.dummyVerify(context.Background(), "x")
 	}
 	for _, d := range slept {
 		if d != 90*time.Millisecond {

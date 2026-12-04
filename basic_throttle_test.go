@@ -201,9 +201,9 @@ func TestUnknownUserDoesTheSameWorkWithoutTouchingAnAccount(t *testing.T) {
 	}))
 	s := &server{who: map[string]*directory.Identity{"eli": known}}
 	var slept, padded []time.Duration
-	dummySleep = func(d time.Duration) { slept = append(slept, d) }
+	dummySleep = func(_ context.Context, d time.Duration) { slept = append(slept, d) }
 	padSleep = func(_ context.Context, d time.Duration) { padded = append(padded, d) }
-	t.Cleanup(func() { dummySleep, padSleep = time.Sleep, realThrottleSleep })
+	t.Cleanup(func() { dummySleep, padSleep = realThrottleSleep, realThrottleSleep })
 
 	if s.matches("eli", "x") {
 		t.Fatal("a wrong password matched")

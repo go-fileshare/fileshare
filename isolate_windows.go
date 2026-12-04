@@ -27,6 +27,8 @@ func passReady(*exec.Cmd) (*readyPipe, error) { return nil, nil }
 
 func watchReady(_ *exec.Cmd, _ *readyPipe, index int, ready chan<- int) { ready <- index }
 
+func (*readyPipe) discard() {}
+
 func signalChildReady() {}
 
 func inheritedListener(addr string) (net.Listener, error) {

@@ -100,6 +100,58 @@ func TestIsolatedParentStopsWhenThePipeCannotBeMade(t *testing.T) {
 	}
 }
 
+// A child that cannot be started leaves no pipe open behind it.
+func TestAChildThatCannotStartLeavesNoPipeOpen(t *testing.T) {
+	needProtocols(t, "webdav")
+	var made []*os.File
+	newPipe = func() (*os.File, *os.File, error) {
+		r, w, err := os.Pipe()
+		made = append(made, r, w)
+		return r, w, err
+	}
+	t.Cleanup(func() { newPipe = os.Pipe })
+	cfg := &config{
+		Shares: []shareBlock{{Name: "t", Protocols: []string{"webdav"}}},
+		Serves: []serveBlock{{Protocol: "webdav", Addr: "127.0.0.1:0"}},
+	}
+	childExe = func() (string, error) { return "/nonexistent/never-run", nil }
+	t.Cleanup(func() { childExe = os.Executable })
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := runIsolated(ctx, cfg, os.Stdout, nil); err == nil {
+		t.Fatal("a child that cannot start was reported fine")
+	}
+	if len(made) != 2 {
+		t.Fatalf("%d pipe ends made, want 2", len(made))
+	}
+	for _, f := range made {
+		if err := f.Close(); err == nil {
+			t.Error("a pipe end was still open after the failed start")
+		}
+	}
+}
+
+// A descriptor that is not a pipe is never written to, whoever named it.
+func TestSignalChildReadyWritesOnlyToAPipe(t *testing.T) {
+	f, err := os.CreateTemp(t.TempDir(), "notapipe")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	fd, err := syscall.Dup(int(f.Fd()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("FILESHARE_READY", strconv.Itoa(fd))
+	signalChildReady()
+	if st, err := f.Stat(); err != nil || st.Size() != 0 {
+		t.Errorf("a regular file was written to: %v, %v", st, err)
+	}
+	if err := syscall.Close(fd); err != nil {
+		t.Errorf("the descriptor was closed by the child: %v", err)
+	}
+}
+
 // Whatever the variable holds, a child never writes to a descriptor that is not
 // one the parent passed: the standard three stay open and stay quiet.
 func TestSignalChildReadyLeavesTheStandardDescriptorsAlone(t *testing.T) {

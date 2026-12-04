@@ -775,7 +775,7 @@ func (s *server) matchesCtx(ctx context.Context, user, password string) bool {
 	if !ok {
 		// An unknown name costs what a refused known one costs: how long a
 		// refusal takes must not say whether the name exists.
-		s.dummyVerify(password)
+		s.dummyVerify(ctx, password)
 		return false
 	}
 	start := time.Now()
@@ -795,7 +795,7 @@ func (s *server) matchesCtx(ctx context.Context, user, password string) bool {
 // dummySleep is how an unknown name spends the time a refusal takes; padSleep
 // is how a known one is brought up to it. Variables so a test can see them.
 var (
-	dummySleep = time.Sleep
+	dummySleep = realThrottleSleep
 	padSleep   = realThrottleSleep
 )
 
@@ -820,10 +820,10 @@ func (s *server) seedRefusals(who map[string]*directory.Identity) {
 // same for a name any source holds. It never touches a real account: a bind with
 // a wrong password counts toward that user's lockout in the directory and is
 // logged against them.
-func (s *server) dummyVerify(password string) {
+func (s *server) dummyVerify(ctx context.Context, password string) {
 	got, want := sha256.Sum256([]byte(password)), sha256.Sum256([]byte("fileshare dummy credential"))
 	subtle.ConstantTimeCompare(got[:], want[:])
-	dummySleep(s.refusals.floor())
+	dummySleep(ctx, s.refusals.floor())
 }
 
 // keysFor is what SFTP asks. The lines a directory holds are parsed here,

@@ -137,9 +137,15 @@ type authThrottle struct {
 	waiting atomic.Int64
 	pmu     sync.Mutex
 	pending map[string]int
-	// seen holds the (source, name) pairs that have logged in successfully.
-	seen map[string]struct{}
+	// seen holds the (source, name) pairs that have logged in successfully, and
+	// when they last did.
+	seen map[string]time.Time
+	now  func() time.Time
 }
+
+// seenKeep is how long a source that logged in is safe from being forgotten to
+// make room for a new one.
+const seenKeep = 24 * time.Hour
 
 func newAuthThrottle(now func() time.Time) *authThrottle {
 	return &authThrottle{
@@ -149,7 +155,8 @@ func newAuthThrottle(now func() time.Time) *authThrottle {
 		name: newFailTable(now, 0, basicTable),
 
 		pending: map[string]int{},
-		seen:    map[string]struct{}{},
+		seen:    map[string]time.Time{},
+		now:     now,
 	}
 }
 
@@ -307,11 +314,7 @@ func (s *server) basicLogin(w http.ResponseWriter, r *http.Request) (name string
 		if t.known(src, name) {
 			return name, true, false
 		}
-		switch t.stranger(ctx, src, name) {
-		case strangerRefused:
-			refuseThrottled(w)
-			return name, false, true
-		case strangerLeft:
+		if !t.stranger(ctx, src, name) {
 			return name, false, false
 		}
 		t.remember(src, name)
@@ -324,33 +327,28 @@ func (s *server) basicLogin(w http.ResponseWriter, r *http.Request) (name string
 	return name, false, false
 }
 
-// What waiting for a right password from a source not known as that name came to.
-const (
-	strangerServed  = iota // waited out: the password is accepted
-	strangerRefused        // too many already wait: 429, as for a failure
-	strangerLeft           // the client hung up first: nothing is accepted
-)
-
 // stranger makes a right password from a source that has never logged in as
 // this name wait as long as a wrong one would, and counts a client that hangs
 // up first as a failure, so that neither the speed of the answer nor the count
-// left behind tells right from wrong. It never refuses for good: the wait is
-// bounded (basicDelayMax) and a known source is not delayed at all.
-func (t *authThrottle) stranger(ctx context.Context, src, name string) int {
+// left behind tells right from wrong. True means the password is accepted.
+// A right password is NEVER refused: when the places are full it waits all the
+// same, without taking one (the wait is bounded by basicDelayMax and by the
+// request), so strangers who fill the places cannot lock the person out. The
+// walls per source, pair and network still bound the guessing.
+func (t *authThrottle) stranger(ctx context.Context, src, name string) bool {
 	key := nameKey(name)
 	d := delayFor(t.name.count(key) + 1) // what a failure of this name would wait
 	if d > 0 {
-		if !t.hold(key) {
-			return strangerRefused
+		if t.hold(key) {
+			defer t.release(key)
 		}
-		defer t.release(key)
 		throttleSleep(ctx, d)
 	}
 	if ctx.Err() != nil {
 		t.fail(src, name)
-		return strangerLeft
+		return false
 	}
-	return strangerServed
+	return true
 }
 
 // known says whether this source has logged in as this name before.
@@ -361,19 +359,32 @@ func (t *authThrottle) known(src, name string) bool {
 	return ok
 }
 
-// remember keeps a source that has logged in as this name; a full table drops
-// an arbitrary entry. Only a right password gets here.
+// remember keeps a source that has logged in as this name. A full table makes
+// room by forgetting the longest-silent of a sample, and only when that one has
+// been silent for seenKeep: otherwise the newcomer is not kept (it waits again
+// next time), so that new sources cannot flush the ones that log in. Only a
+// right password gets here.
 func (t *authThrottle) remember(src, name string) {
 	t.pmu.Lock()
 	defer t.pmu.Unlock()
 	k := pairKey(src, name)
+	now := t.now()
 	if _, ok := t.seen[k]; !ok && len(t.seen) >= basicTable {
-		for old := range t.seen {
-			delete(t.seen, old)
-			break
+		victim, oldest, seen := "", time.Time{}, 0
+		for k, at := range t.seen { // map order starts anywhere: a sample
+			if seen == 0 || at.Before(oldest) {
+				victim, oldest = k, at
+			}
+			if seen++; seen >= basicEvictSample {
+				break
+			}
 		}
+		if now.Sub(oldest) < seenKeep {
+			return
+		}
+		delete(t.seen, victim)
 	}
-	t.seen[k] = struct{}{}
+	t.seen[k] = now
 }
 
 // proxiesFor is the trusted_proxies of the protocol's serve block.

@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"strconv"
+	"syscall"
 )
 
 // The parent binds, the child inherits.
@@ -55,6 +56,12 @@ func passReady(cmd *exec.Cmd) (*readyPipe, error) {
 	return &readyPipe{r, w}, nil
 }
 
+// discard closes both ends of a pipe whose child never started.
+func (p *readyPipe) discard() {
+	p.r.Close()
+	p.w.Close()
+}
+
 // watchReady drops the parent's copy of the write end and, in the background,
 // sends the child's index on ready when its byte arrives. A child that dies
 // first closes the pipe and sends nothing.
@@ -80,6 +87,11 @@ func signalChildReady() {
 	os.Unsetenv("FILESHARE_READY")
 	fd, err := strconv.Atoi(v)
 	if err != nil || fd < 3 {
+		return
+	}
+	// Only a pipe: a descriptor that is anything else was not made by the parent.
+	var st syscall.Stat_t
+	if syscall.Fstat(fd, &st) != nil || st.Mode&syscall.S_IFMT != syscall.S_IFIFO {
 		return
 	}
 	if f := os.NewFile(uintptr(fd), "ready"); f != nil {

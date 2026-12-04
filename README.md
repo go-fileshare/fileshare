@@ -1772,9 +1772,12 @@ them. A source that has NEVER logged in as that name (this process remembers
 up to 10000 such pairs) waits the same time even with the RIGHT password, so a
 guesser gains nothing by hanging up early or by reading the speed of an answer;
 a source that has logged in as that name before is answered at once. That wait
-is bounded (at most 30 s), a request that hangs up stops waiting, and a place
-that finds the house full (at most 4096 waiting at once, 64 per name) is
-refused with `429`, never answered at once. The padding of a failed login
+is bounded (at most 30 s) and a request that hangs up stops waiting. A WRONG
+password that finds the house full (at most 4096 waiting at once, 64 per name)
+is refused with `429`, never answered at once; a RIGHT one is never refused:
+it waits the same without a place and is served, so filling the places locks
+nobody out. A table of known sources that is full keeps the ones that logged
+in within the day and does not keep the newcomer. The padding of a failed login
 ends with the request and is capped at 5 s. S3 signature checks have no name
 wait, only the walls above. A table that fills makes room for a new source by
 dropping the least-failing entries it samples, so a flood of one-off sources

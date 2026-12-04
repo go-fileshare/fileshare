@@ -176,6 +176,7 @@ func runIsolated(ctx context.Context, cfg *config, out *os.File, files []string)
 			return fmt.Errorf("%s: %w", b.Protocol, err)
 		}
 		if err := cmd.Start(); err != nil {
+			readyEnd.discard()
 			stopAll()
 			return fmt.Errorf("%s: %w", b.Protocol, err)
 		}

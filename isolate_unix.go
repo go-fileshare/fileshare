@@ -58,6 +58,9 @@ func passReady(cmd *exec.Cmd) (*readyPipe, error) {
 
 // discard closes both ends of a pipe whose child never started.
 func (p *readyPipe) discard() {
+	if p == nil {
+		return
+	}
 	p.r.Close()
 	p.w.Close()
 }

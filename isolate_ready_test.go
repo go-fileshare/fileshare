@@ -64,6 +64,16 @@ func TestTheReadyByteReachesTheParent(t *testing.T) {
 	}
 }
 
+// Discarding a pipe that was never made is a no-op, not a crash.
+func TestDiscardOfNoPipeIsHarmless(t *testing.T) {
+	defer func() {
+		if r := recover(); r != nil {
+			t.Fatalf("discard of a nil pipe panicked: %v", r)
+		}
+	}()
+	(*readyPipe)(nil).discard()
+}
+
 func failingPipe(t *testing.T) {
 	t.Helper()
 	newPipe = func() (*os.File, *os.File, error) { return nil, nil, errors.New("no pipe for you") }

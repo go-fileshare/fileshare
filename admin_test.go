@@ -149,6 +149,18 @@ func startManagedAdmin(t *testing.T, dir, extra, admin string) *managed {
 	t.Cleanup(func() { conn.Close() })
 	m.client = adminv1.NewAdminServiceClient(conn)
 	m.health = healthpb.NewHealthClient(conn)
+	// The metrics socket is bound while the server comes up; a slow runner can be
+	// asked before it exists.
+	for deadline := time.Now().Add(10 * time.Second); ; time.Sleep(10 * time.Millisecond) {
+		c, err := net.Dial("unix", sock+"/metrics.sock")
+		if err == nil {
+			c.Close()
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("the metrics socket never came up: %v", err)
+		}
+	}
 	m.metrics = &http.Client{Transport: &http.Transport{
 		DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
 			return (&net.Dialer{}).DialContext(ctx, "unix", sock+"/metrics.sock")

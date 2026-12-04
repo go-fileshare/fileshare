@@ -491,3 +491,20 @@ func TestEvictionLooksAtAFewEntriesOnly(t *testing.T) {
 		t.Errorf("the least-failing of the whole table went %d times in %d: the sample is not bounded", wholeTable, trials)
 	}
 }
+
+// turn reports a refusal, and does not wait, when admission fails.
+func TestTurnReportsARefusalWhenAdmissionFails(t *testing.T) {
+	now := time.Unix(1e9, 0)
+	th := newAuthThrottle(func() time.Time { return now })
+	var slept []time.Duration
+	throttleSleep = func(_ context.Context, d time.Duration) { slept = append(slept, d) }
+	t.Cleanup(func() { throttleSleep = realThrottleSleep })
+	for i := 0; i < basicDelayFree+1; i++ {
+		th.fail(fmt.Sprintf("192.0.%d.1", i), "alice")
+	}
+	th.wsrc["198.51.100.1"] = basicWaitersPerSource
+	refused, hungUp := th.turn(context.Background(), "198.51.100.1", "alice")
+	if !refused || hungUp || len(slept) != 0 {
+		t.Errorf("refused %v, hungUp %v, waits %v: want a refusal without a wait", refused, hungUp, slept)
+	}
+}

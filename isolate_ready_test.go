@@ -112,7 +112,13 @@ func TestSignalChildReadyLeavesTheStandardDescriptorsAlone(t *testing.T) {
 				t.Fatalf("FILESHARE_READY=%q closed descriptor %d: %v", v, fd, e)
 			}
 		}
-		if got := os.Getenv("FILESHARE_READY"); got != "" {
+		got, set := os.LookupEnv("FILESHARE_READY")
+		if v == "" {
+			// Nothing was passed: the environment is left exactly as it was.
+			if !set {
+				t.Errorf("an empty variable was removed")
+			}
+		} else if set {
 			t.Errorf("the variable was left set to %q", got)
 		}
 	}

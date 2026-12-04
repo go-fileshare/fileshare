@@ -74,8 +74,11 @@ func watchReady(_ *exec.Cmd, p *readyPipe, index int, ready chan<- int) {
 // hand, with nothing inherited, it does nothing.
 func signalChildReady() {
 	v := os.Getenv("FILESHARE_READY")
+	if v == "" {
+		return // nothing was inherited: the environment is left as it is
+	}
 	os.Unsetenv("FILESHARE_READY")
-	fd, err := strconv.Atoi(v) // "" is no number: nothing was inherited
+	fd, err := strconv.Atoi(v)
 	if err != nil || fd < 3 {
 		return
 	}

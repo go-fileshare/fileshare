@@ -102,7 +102,69 @@ func (h *s3ByUser) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		unsignedS3(w, r)
 		return
 	}
-	srv.ServeHTTP(w, r)
+	// A signature that does not verify is a wrong password, as a Basic login
+	// with one is: counted by the same throttle, for this source only.
+	t := h.server.throttle()
+	src := clientSource(r, h.server.proxiesFor("s3"))
+	if t.blocked(src, user) {
+		refuseThrottled(w)
+		return
+	}
+	watch := &sigWatch{ResponseWriter: w, head: r.Method == http.MethodHead}
+	srv.ServeHTTP(watch, r)
+	switch {
+	case watch.head && watch.status == http.StatusForbidden:
+		// The reason of a HEAD's 403 cannot be read, so it may be a policy:
+		// counted against this source and pair, never the network or the name.
+		t.failOwn(src, user)
+	case watch.badSignature():
+		t.fail(src, user)
+	}
+}
+
+// sigWatch passes a response through and notes whether it was the refusal of a
+// signature: a 403 whose error code says the key or the signature is wrong. A
+// 403 for anything else (a policy, a read-only share) is a person at work, not
+// a guess.
+type sigWatch struct {
+	http.ResponseWriter
+	status int
+	// body is the start of a 403's answer; head says the request was a HEAD,
+	// whose answer has no body to read the reason from.
+	body []byte
+	head bool
+}
+
+func (w *sigWatch) WriteHeader(code int) {
+	if w.status == 0 {
+		w.status = code
+	}
+	w.ResponseWriter.WriteHeader(code)
+}
+
+func (w *sigWatch) Write(b []byte) (int, error) {
+	if w.status == 0 {
+		w.status = http.StatusOK
+	}
+	if w.status == http.StatusForbidden && len(w.body) < 1024 {
+		w.body = append(w.body, b[:min(len(b), 1024-len(w.body))]...)
+	}
+	return w.ResponseWriter.Write(b)
+}
+
+// Unwrap lets http.ResponseController reach the real writer (Flush).
+func (w *sigWatch) Unwrap() http.ResponseWriter { return w.ResponseWriter }
+
+func (w *sigWatch) badSignature() bool {
+	// A HEAD is answered without a body, so the reason cannot be read: every 403
+	// to one is counted by the caller against its own source and pair only
+	// (failOwn): a policy denial must never weigh on a neighbour.
+	if w.head {
+		return false
+	}
+	// body is only ever filled on a 403 (Write), so an empty one is any other answer.
+	body := string(w.body)
+	return strings.Contains(body, "SignatureDoesNotMatch") || strings.Contains(body, "InvalidAccessKeyId")
 }
 
 // serveSession serves a request signed with temporary credentials. Whether

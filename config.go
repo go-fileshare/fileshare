@@ -217,6 +217,11 @@ type oidcBlock struct {
 	// JWKSURL skips discovery, for a provider that publishes no
 	// /.well-known/openid-configuration.
 	JWKSURL string `hcl:"jwks_url,optional"`
+	// ClientID is the OAuth client that logs people in (the application the
+	// ID tokens are minted for). A token addressed to it as well as to this
+	// server is an ID token, whatever its claims say, and is refused. It must
+	// differ from audience; empty, nothing is checked.
+	ClientID string `hcl:"client_id,optional"`
 	// UsernameClaim is which claim names the person, in the names the shares
 	// are written with. Default preferred_username, then a VERIFIED email,
 	// then sub. "email" is accepted only with email_verified true (OpenID
@@ -526,10 +531,11 @@ type serveBlock struct {
 	// needs sts, or nobody could sign at all. Default true.
 	StaticKeys *bool `hcl:"static_keys,optional"`
 	// TrustedProxies are the addresses or CIDRs of the reverse proxies in
-	// front of this listener (the ones plaintext = true is for). Only a
-	// request that arrives FROM one is believed about its client, through
-	// X-Forwarded-For: STS counts requests per client with it. Without the
-	// list every client behind a proxy is one source.
+	// front of this listener (the ones plaintext = true is for), for webdav and
+	// s3. Only a request that arrives FROM one is believed about its client,
+	// through X-Forwarded-For: the failed-password throttle and STS count per
+	// client with it. Without the list every client behind a proxy is one
+	// source, and one client's failures throttle them all.
 	TrustedProxies []string `hcl:"trusted_proxies,optional"`
 
 	proxies []netip.Prefix
@@ -626,8 +632,8 @@ func (c *config) checkSTS() error {
 	for i := range c.Serves {
 		b := &c.Serves[i]
 		if len(b.TrustedProxies) > 0 {
-			if !(b.Protocol == "s3" && b.STS) {
-				return fmt.Errorf("%s: trusted_proxies is for s3 with sts = true, where it says who asked", b.Protocol)
+			if b.Protocol != "s3" && b.Protocol != "webdav" {
+				return fmt.Errorf("%s: trusted_proxies is for webdav and s3, the protocols that sit behind an HTTP proxy, where it says who asked", b.Protocol)
 			}
 			b.proxies = nil
 			for _, e := range b.TrustedProxies {
@@ -969,6 +975,15 @@ func (c *config) check() error {
 		case o.Audience == "":
 			return fmt.Errorf("the oidc block has no audience: a token minted for another service is a " +
 				"valid token, and a server that does not check accepts every one that provider ever signed")
+		case (c.servesProtocol("webdav") || c.stsOn()) && o.ClientID == "":
+			// ⛔ A token over webdav or STS must not be an ID token, and nothing in
+			// its claims says so for certain where a provider types both "JWT":
+			// what does is the application that logs people in, which an ID token
+			// is addressed to and an access token for this server is not.
+			return fmt.Errorf("the oidc block has no client_id: the OAuth application that logs people in, " +
+				"so that an ID token minted for it is refused (it must differ from the audience)")
+		case o.ClientID != "" && o.ClientID == o.Audience:
+			return fmt.Errorf("oidc client_id is the audience: every token this server accepts is addressed to it, and every one would be refused")
 		case !c.servesProtocol("webdav") && !c.stsOn() && !(c.servesProtocol("sftp") && (o.SSHCAFile != "" || o.OpksshClientID != "")):
 			// ⛔ Not a warning: a configuration that names a provider and
 			// serves nothing that can carry its word does not do what it says.

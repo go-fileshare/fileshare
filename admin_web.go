@@ -51,7 +51,13 @@ func openWebIssuers(b *adminWebBlock) ([]webIssuer, error) {
 	for _, i := range b.Issuers {
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		v, err := oidc.New(ctx, oidc.Config{Issuer: i.Issuer, Audience: i.Audience,
-			JWKSURL: i.JWKSURL, GroupsClaim: i.GroupsClaim})
+			JWKSURL: i.JWKSURL, GroupsClaim: i.GroupsClaim,
+			// An access token (RFC 9068), never an ID token: an ID token is
+			// proof of a login for the client that asked for it, not a
+			// credential to present to an API. "at+jwt" unless the issuer
+			// says its access tokens are typed "JWT"; an ID token is refused
+			// either way (idTokenSign).
+			Type: i.typ()})
 		cancel()
 		if err != nil {
 			return nil, fmt.Errorf("web: issuer %s: %w", i.Issuer, err)
@@ -112,6 +118,18 @@ func (g *webGate) authorize(ctx context.Context, procedure string) (context.Cont
 	tok, err := w.v.Verify(ctx, raw)
 	if err != nil {
 		return refuse(connect.CodeUnauthenticated, fmt.Sprintf("a token from %s: %v", w.Issuer, err))
+	}
+	if sign := idTokenSign(tok); sign != "" {
+		return refuse(connect.CodeUnauthenticated, fmt.Sprintf("a token from %s that is an ID token (%s), not an access token", w.Issuer, sign))
+	}
+	if loginClientAddressed(tok, w.ClientID, w.Audience) {
+		return refuse(connect.CodeUnauthenticated, fmt.Sprintf("a token from %s that is also addressed to the login client_id: an ID token", w.Issuer))
+	}
+	// With the "JWT" opt-in the typ header no longer tells an access token from
+	// an ID token, and an ID token with no nonce or hash claim passes the check
+	// above: an access token always has a scope, an ID token never does.
+	if w.typ() == "" && lacksScope(tok) {
+		return refuse(connect.CodeUnauthenticated, fmt.Sprintf("a token from %s with no scope or scp claim: not an access token", w.Issuer))
 	}
 	if !slices.Contains(w.Subjects, tok.Subject()) && !slices.ContainsFunc(tok.Groups(), func(g string) bool { return slices.Contains(w.Groups, g) }) {
 		return refuse(connect.CodePermissionDenied, fmt.Sprintf("%s %s is not an administrator here", w.Issuer, tok.Subject()))

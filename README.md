@@ -1114,6 +1114,16 @@ process is never told about. A `serve` block that would end up carrying nothing
 is refused too, before any image is opened, naming the shares that were kept
 from it and why.
 
+Each child runs as the server does, over the listener the parent bound: its own
+TLS generation and panic recovery, the directory read again on `reload` and
+SIGHUP (the parent takes it and passes it to each child), and the CRL and KRL
+refresh. A protocol that no share is served over
+gets no process: it is announced as `NOTHING` and skipped, and the others run;
+the server stops only when no protocol serves anything. An `ssf` block is
+refused with `--isolate`: a shared-signals stream has one consumer, and a
+receiver in every process would split its events between them. Serve without
+`--isolate` to use one.
+
 ## A device, not only an image
 
 ```hcl
@@ -1394,6 +1404,29 @@ reason, and every change made, goes to the audit output under
 `oidc=<issuer> <sub>`. There is no CORS: browsers reach it through the UIs'
 server, not directly. Requests are bounded to 1 MiB and every phase of a
 connection has a timeout.
+
+The token must be an access token: its header `typ` is `at+jwt` (RFC 9068), and
+a token that carries a login's claims (`nonce`, `at_hash`, `c_hash`) is an ID
+token and is refused whatever its `typ`. A provider that types its access
+tokens `JWT` (Keycloak, Microsoft Entra) is served by saying so on its issuer
+block, `access_token_typ = "JWT"` (the default is `"at+jwt"`); the ID-token
+refusal stays. The WebDAV bearer of an `oidc` block applies the same
+ID-token refusal.
+
+⛔ With `access_token_typ = "JWT"` the header can no longer tell an access token
+from an ID token, and a provider is free to omit `nonce`, `at_hash` and
+`c_hash` from an ID token. Two more checks stand in: the token must carry a
+`scope` (or Entra's `scp`) claim, which an access token has and an ID token
+does not; and when the issuer block (or the `oidc` block) names the login
+application with `client_id = "..."`, a token addressed to it as well as to this
+server is refused. Name the client: without it the residual risk is an ID token
+of the login application that happens to carry a `scope` and this server's
+audience, which only a provider that mints such tokens can produce. An `oidc`
+block that serves WebDAV or STS **must** name `client_id`, and it must differ
+from the `audience` (the configuration is refused otherwise). The WebDAV bearer
+does not require a `scope`: Entra's application tokens carry `roles` instead,
+and its `typ` is not checked at all, so `client_id` is the check to rely on
+there.
 
 `--isolate` does not go with an `admin` block yet: there is no one process a
 change could be applied to.
@@ -1773,6 +1806,54 @@ warned about. Serve it with `tls = true`, or — when TLS is terminated in front
 of it, by a proxy — say so with `plaintext = true`. Loopback addresses, and a
 server with nobody to authenticate, are unaffected. `fileshare check` says, per
 protocol, what is encrypted and what is in the clear on purpose.
+
+**Guessing a password is slowed down, per source.** WebDAV Basic and S3
+signature checks count a source's own failures: 30 failed attempts from one
+address (an IPv6 address counts as its /64) in the window, or 10 for one
+(address, name) pair, are answered `429` with `Retry-After: 60` (an S3 request
+counts when its signature failed; a HEAD refused with 403 counts against that
+address and that (address, name) pair ONLY, since its answer has no body to
+tell a bad signature from a policy: it never counts toward the /24 or /48
+wall or the name's delay. The price is that every client behind one shared
+address, such as a NAT or a proxy not listed in `trusted_proxies`, shares that
+address's allowance, so HEADs a policy keeps denying can fill it for the others
+behind the same address, and for no other address). Failures from one /24
+(IPv4) or /48 (IPv6) in the window past 300 refuse the whole range. **The
+per-source and per-network walls are the real bound on guessing**; the name's
+delay only slows. On WebDAV Basic, a name that is being guessed from anywhere
+makes the answer to a WRONG password wait (none for 10 failures in a minute,
+then 200 ms doubling to 30 s), and nobody can lock a person out by failing as
+them. A source that has NEVER logged in as that name (this process remembers
+up to 10000 such pairs) waits the same time whatever the password, and the
+password is looked at only AFTER the wait: whether the house is full decides
+nothing about the answer, so a guesser gains nothing by hanging up early, by
+reading the speed of an answer or by filling the places (4096 waiting at once,
+64 per name; a request past them still waits the same, without a place). A
+source that has logged in as that name before is answered at once when right,
+and a wrong password from it waits when a place is free. That wait is bounded
+(at most 30 s) and a request that hangs up stops waiting. The waiters are
+bounded BEFORE the password is looked at: 8 per source address, 4 per
+(address, name) pair, 32 per /24 or /48 and 256 without a place in all; a
+request over one is refused with `429` whatever its password. This trades
+availability for confidentiality: a flood of waiters can make a stranger's
+right password get `429` too, but never tells it from a wrong one. Every
+successful login of a known source refreshes its stamp, and a full table of
+known sources makes room only by dropping the one least recently seen, and
+only if it has been silent for a day; otherwise it does not keep the newcomer.
+The padding of a failed login
+ends with the request and is capped at 5 s. S3 signature checks have no name
+wait, only the walls above. A table that fills makes room for a new source by
+dropping the least-failing entries it samples, so a flood of one-off sources
+cannot hide the next one. Behind a proxy every client is one address: name the
+proxies with `trusted_proxies = ["10.0.0.0/24"]` on the `webdav` or `s3` serve
+block, and only a request arriving from one is believed about its client (by
+the right-most `X-Forwarded-For` hop that is not itself a trusted proxy). Every
+failed login takes at least as long as the slowest refusal this server has seen
+(20 ms before it has seen any), so timing tells neither a name that exists from
+one that does not, nor which source holds it. SMB's NTLM check is
+done inside the SMB library and is **not** throttled here: do not expose it to
+networks you do not trust, or turn it off with `ntlm = false` and a `kerberos`
+block.
 
 **NFS over TLS proves the machine, not the person.** `client_ca_file` makes a
 client present a certificate from that authority — which host is mounting —

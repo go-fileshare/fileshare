@@ -30,6 +30,7 @@ func TestATokenOpensWebDAVAndNothingElse(t *testing.T) {
 oidc {
   issuer      = %q
   audience    = "fileshare"
+  client_id    = "app"
   local_names = true   # this provider's names are this file's names
 }
 
@@ -113,6 +114,43 @@ share "open" { image = %q }
 // trust_all is the other shape: the provider IS the directory, and it is
 // spelled out because it is the difference between "these people" and
 // "everybody that provider has".
+// An ID token is a login's proof for the client that asked, not a credential
+// for this server: the WebDAV bearer refuses one that carries a login's claims,
+// and keeps taking a plain access token.
+func TestTheWebDAVBearerRefusesAnIDToken(t *testing.T) {
+	p := newIDP(t)
+	dir := t.TempDir()
+	open := image(t, dir, "open.img", map[string]string{"/b.txt": "b"})
+	body := people(t, dir) + fmt.Sprintf(`
+oidc {
+  issuer      = %q
+  audience    = "fileshare"
+  client_id    = "app"
+  local_names = true
+}
+
+share "open" { image = %q }
+`, p.URL, hclPath(open)) + serveBlocks()
+	r := start(t, body)
+	claims := func(extra map[string]any) map[string]any {
+		m := map[string]any{"iss": p.URL, "sub": "u-1", "aud": "fileshare",
+			"exp": time.Now().Add(time.Hour).Unix(), "preferred_username": "alice"}
+		for k, v := range extra {
+			m[k] = v
+		}
+		return m
+	}
+	// Signed by the in-process signer, so that the test runs without pyjwt.
+	if got, err := webdavGetToken(r, p.joseSign(t, claims(nil)), "/open/b.txt"); err != nil || string(got) != "b" {
+		t.Fatalf("control, an access token: %v (%q)", err, got)
+	}
+	for _, claim := range []string{"nonce", "at_hash", "c_hash"} {
+		if got, err := webdavGetToken(r, p.joseSign(t, claims(map[string]any{claim: "x"})), "/open/b.txt"); err == nil {
+			t.Errorf("a token carrying %q was taken for an access token: %q", claim, got)
+		}
+	}
+}
+
 func TestTrustAllAcceptsAnybodyTheProviderVouchesFor(t *testing.T) {
 	needUsers(t)
 	p := newIDP(t)
@@ -122,6 +160,7 @@ func TestTrustAllAcceptsAnybodyTheProviderVouchesFor(t *testing.T) {
 oidc {
   issuer    = %q
   audience  = "fileshare"
+  client_id  = "app"
   trust_all = true
 }
 
@@ -167,6 +206,7 @@ func TestOIDCWithoutWebDAVIsRefused(t *testing.T) {
 oidc {
   issuer   = "https://login.example.test"
   audience = "fileshare"
+  client_id = "app"
 }
 
 share "open" { image = %q }
@@ -185,6 +225,7 @@ serve %q {}
 oidc {
   issuer      = "https://login.example.test"
   audience    = "fileshare"
+  client_id    = "app"
   ssh_ca_file = %q
 }
 
@@ -211,6 +252,35 @@ share "open" { image = %q }
 	}
 }
 
+// A provider block that serves WebDAV or STS names the login client: without
+// it an ID token minted for the app could not be told from an access token.
+func TestTheOIDCBlockNamesTheLoginClient(t *testing.T) {
+	dir := t.TempDir()
+	img := image(t, dir, "open.img", map[string]string{"/b.txt": "b"})
+	for name, c := range map[string]struct{ client, want string }{
+		"missing":          {"", "no client_id"},
+		"the audience":     {`client_id = "fileshare"`, "client_id is the audience"},
+		"another one (ok)": {`client_id = "app"`, ""},
+	} {
+		body := fmt.Sprintf(`
+oidc {
+  issuer   = "https://login.example.test"
+  audience = "fileshare"
+  %s
+}
+
+share "open" { image = %q }
+`, c.client, hclPath(img)) + serveBlocks()
+		_, err := loadConfig([]string{write(t, dir, strings.ReplaceAll(name, " ", "_")+".hcl", body)})
+		switch {
+		case c.want == "" && err != nil:
+			t.Errorf("%s: refused: %v", name, err)
+		case c.want != "" && (err == nil || !strings.Contains(err.Error(), c.want)):
+			t.Errorf("%s: error = %v, want %q", name, err, c.want)
+		}
+	}
+}
+
 // check says which protocols a token can be carried by, which is one.
 func TestCheckSaysWhereATokenWorks(t *testing.T) {
 	needUsers(t)
@@ -221,6 +291,7 @@ func TestCheckSaysWhereATokenWorks(t *testing.T) {
 oidc {
   issuer   = %q
   audience = "fileshare"
+  client_id = "app"
 }
 
 share "open" { image = %q }
@@ -354,6 +425,7 @@ func TestAProviderNameIsNotALocalAccountUnlessSaidSo(t *testing.T) {
 oidc {
   issuer   = %q
   audience = "fileshare"
+  client_id = "app"
 }
 
 share "photos" {

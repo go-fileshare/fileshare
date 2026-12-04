@@ -314,6 +314,7 @@ ssh_domains = ["files.example.org"]
 oidc {
   issuer      = %q
   audience    = "fileshare"
+  client_id    = "app"
   ssh_ca_file = %q
 }
 
@@ -384,6 +385,7 @@ serve "sftp" {}
 		 oidc {
 		   issuer      = "https://idp.example.org"
 		   audience    = "fileshare"
+		   client_id    = "app"
 		   ssh_ca_file = "/bridge-ca.pub"
 		 }`,
 	} {

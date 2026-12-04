@@ -375,11 +375,19 @@ func TestSTS_TrustedProxiesConfig(t *testing.T) {
 	}
 	for name, b := range map[string]serveBlock{
 		"not an address": {Protocol: "s3", STS: true, Addr: "127.0.0.1:0", TrustedProxies: []string{"proxy.example"}},
-		"without sts":    {Protocol: "s3", Addr: "127.0.0.1:0", TrustedProxies: []string{"10.0.0.0/8"}},
-		"on webdav":      {Protocol: "webdav", TrustedProxies: []string{"10.0.0.0/8"}},
+		"on nfs":         {Protocol: "nfs", TrustedProxies: []string{"10.0.0.0/8"}},
 	} {
 		if err := (&config{OIDC: good.OIDC, Serves: []serveBlock{b}}).checkSTS(); err == nil {
 			t.Errorf("%s: ACCEPTED", name)
+		}
+	}
+	// The failed-login throttle reads them on s3 without sts and on webdav too.
+	for name, b := range map[string]serveBlock{
+		"s3 without sts": {Protocol: "s3", Addr: "127.0.0.1:0", TrustedProxies: []string{"10.0.0.0/8"}},
+		"webdav":         {Protocol: "webdav", TrustedProxies: []string{"10.0.0.0/8"}},
+	} {
+		if err := (&config{OIDC: good.OIDC, Serves: []serveBlock{b}}).checkSTS(); err != nil {
+			t.Errorf("%s: %v", name, err)
 		}
 	}
 }

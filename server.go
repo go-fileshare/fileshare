@@ -4,6 +4,8 @@ package main
 
 import (
 	"context"
+	"crypto/sha256"
+	"crypto/subtle"
 	"crypto/tls"
 	"errors"
 	"fmt"
@@ -46,7 +48,9 @@ type server struct {
 	// inherited are the listeners a launcher bound, one per serve block in
 	// order; nil binds them here.
 	inherited []net.Listener
-	name      string
+	// hupReady, when set, is called once the process takes SIGHUP as a reload.
+	hupReady func()
+	name     string
 	// shares is replaced whole when the admin API changes them, and read
 	// through currentShares; a *share is never modified once it is here.
 	sharesMu sync.RWMutex
@@ -74,6 +78,13 @@ type server struct {
 	// both only with sts = true on the s3 serve block (sts.go).
 	oidcAccess *oidc.Verifier
 	sts        *stsStore
+
+	// basic counts failed password logins (basic_throttle.go); refusals is
+	// how long refusing a known name takes, per source, which an unknown name
+	// spends (dummyVerify).
+	refusals  refusalTimes
+	basicOnce sync.Once
+	basic     *authThrottle
 
 	// hostKeyFile is the SFTP identity, when the configuration named one, and
 	// trustedCAFile the authorities whose certificates are accepted.
@@ -755,8 +766,64 @@ func (s *server) ntKey(user string) ([]byte, bool) {
 // matches answers the question HTTP Basic asks, which anything holding a hash
 // -- or a directory that will bind -- can answer.
 func (s *server) matches(user, password string) bool {
+	return s.matchesCtx(context.Background(), user, password)
+}
+
+// matchesCtx is matches whose padding of a failure ends with the request.
+func (s *server) matchesCtx(ctx context.Context, user, password string) bool {
 	id, ok := s.person(user)
-	return ok && id.Verify(password) == nil
+	if !ok {
+		// An unknown name costs what a refused known one costs: how long a
+		// refusal takes must not say whether the name exists.
+		s.dummyVerify(ctx, password)
+		return false
+	}
+	start := time.Now()
+	err := id.Verify(password)
+	if err != nil {
+		took := time.Since(start)
+		s.refusals.learn(id.Where(), took)
+		// Every failure takes the same: whichever source holds a name, how long
+		// its refusal took must not say where it lives.
+		if pad := s.refusals.floor() - took; pad > 0 {
+			padSleep(ctx, pad)
+		}
+	}
+	return err == nil
+}
+
+// dummySleep is how an unknown name spends the time a refusal takes; padSleep
+// is how a known one is brought up to it. Variables so a test can see them.
+var (
+	dummySleep = realThrottleSleep
+	padSleep   = realThrottleSleep
+)
+
+// seedRefusals measures, once per source of people the configuration file
+// itself holds, how long a refusal takes -- a wrong password against a local
+// hash is safe to try. A source that is asked over a network (a bind with a
+// wrong password counts toward a user's lockout) is never probed: it is
+// learned from real refusals, and assumed refusalUnseeded until then.
+func (s *server) seedRefusals(who map[string]*directory.Identity) {
+	local := hclSource(s.cfg).Describe()
+	for _, id := range who {
+		if w := id.Where(); w == local && !s.refusals.known(w) {
+			start := time.Now()
+			id.Verify("\x00fileshare seed: not a password")
+			s.refusals.learn(w, time.Since(start))
+		}
+	}
+}
+
+// dummyVerify is what an unknown name costs: a constant-time comparison against
+// a fixed value, then the floor every failed login takes (refusals.floor), the
+// same for a name any source holds. It never touches a real account: a bind with
+// a wrong password counts toward that user's lockout in the directory and is
+// logged against them.
+func (s *server) dummyVerify(ctx context.Context, password string) {
+	got, want := sha256.Sum256([]byte(password)), sha256.Sum256([]byte("fileshare dummy credential"))
+	subtle.ConstantTimeCompare(got[:], want[:])
+	dummySleep(ctx, s.refusals.floor())
 }
 
 // keysFor is what SFTP asks. The lines a directory holds are parsed here,
@@ -863,7 +930,11 @@ func (s *server) run(ctx context.Context, cfg *config) error {
 	every, _ := cfg.reloadEvery()
 	stopReload := make(chan struct{})
 	defer close(stopReload)
-	go s.reloadLoop(every, hangups(stopReload), stopReload)
+	hup := hangups(stopReload)
+	if s.hupReady != nil {
+		s.hupReady() // from here a SIGHUP reloads: the parent may forward one
+	}
+	go s.reloadLoop(every, hup, stopReload)
 	for _, l := range s.revocationLists() {
 		go l.run(stopReload)
 	}

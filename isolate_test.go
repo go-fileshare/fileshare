@@ -8,9 +8,19 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
+
+// isolatedPeople gives TestIsolatedForReal its people, as config text, and, when
+// the binary can read them from a database, a way to add one under the running
+// children (nil otherwise: the reload is then not asserted). The sql variant
+// replaces it in isolate_people_sql_test.go.
+var isolatedPeople = func(t *testing.T, dir string) (string, func(int) error) {
+	pw := write(t, dir, "alice.pw", "hunter2\n")
+	return fmt.Sprintf(`user "alice" { password_file = %q }`, hclPath(pw)), nil
+}
 
 // The rule that makes one process per protocol honest: a writable image
 // reached by two protocols would be two drivers over one file.
@@ -171,9 +181,11 @@ func TestIsolatedForReal(t *testing.T) {
 	}
 
 	img := image(t, dir, "public.img", map[string]string{"/greeting.txt": "hello"})
-	pw := write(t, dir, "alice.pw", "hunter2\n")
+	// The people are in a database the test changes under the running children:
+	// a SIGHUP makes a child read it again.
+	people, addPerson := isolatedPeople(t, dir)
 	cfgPath := write(t, dir, "c.hcl", fmt.Sprintf(`
-user "alice" { password_file = %q }
+%s
 
 share "public" {
   image     = %q
@@ -181,7 +193,7 @@ share "public" {
 }
 
 serve %q { addr = "127.0.0.1:0" }
-`, hclPath(pw), hclPath(img), auth.name, auth.name))
+`, people, hclPath(img), auth.name, auth.name))
 
 	cfg, err := loadConfig([]string{cfgPath})
 	if err != nil {
@@ -197,6 +209,19 @@ serve %q { addr = "127.0.0.1:0" }
 
 	childExe = func() (string, error) { return exe, nil }
 	t.Cleanup(func() { childExe = os.Executable })
+
+	// A SIGHUP that arrives while the children are still starting must not end
+	// the parent (its default action) and leave them unsupervised: it is sent
+	// from the start-up itself, and the run below goes on as if nothing came.
+	var early sync.Once
+	isolateAfterStart = func() {
+		early.Do(func() {
+			if err := hangUpSelf(); err != nil {
+				t.Error(err)
+			}
+		})
+	}
+	t.Cleanup(func() { isolateAfterStart = func() {} })
 
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
@@ -224,6 +249,42 @@ serve %q { addr = "127.0.0.1:0" }
 	// It is really serving: something is listening and it is not the parent's
 	// own accept loop, because the parent opened no image at all.
 	waitFor(t, addr)
+
+	// SIGHUP is the reload signal: the parent must outlive it (its default
+	// action ends a process) and hand it to the children, who reload instead of
+	// dying. A parent that stopped, or a child that was killed, would end the
+	// run and put an error on done.
+	if runtime.GOOS != "windows" && addPerson != nil {
+		// No pause and no guess about the child's progress: the parent forwards a
+		// SIGHUP only to a child that has said it is ready, and holds it for the
+		// others (several held ones are one). The HUP sent at start-up above and
+		// those below, each after a person is added, must all leave the run going,
+		// and the child must come to reload: whichever of them it is ready for
+		// finds somebody new.
+		reloaded := false
+		limit := time.Now().Add(20 * time.Second)
+		for i := 0; time.Now().Before(limit) && !reloaded; i++ {
+			if err := addPerson(i); err != nil {
+				t.Fatal(err)
+			}
+			if err := hangUpSelf(); err != nil {
+				t.Fatal(err)
+			}
+			time.Sleep(100 * time.Millisecond)
+			select {
+			case err := <-done:
+				t.Fatalf("SIGHUP stopped the parent: %v", err)
+			default:
+			}
+			b, _ := os.ReadFile(out.Name())
+			reloaded = strings.Contains(string(b), "added bob")
+		}
+		if !reloaded {
+			b, _ := os.ReadFile(out.Name())
+			t.Errorf("the child did not reload after SIGHUP:\n%s", b)
+		}
+		waitFor(t, addr)
+	}
 
 	cancel()
 	select {

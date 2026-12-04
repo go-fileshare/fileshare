@@ -55,8 +55,19 @@ func newIDP(t *testing.T) *idp {
 // joseSign signs with go-jose, which nobody in this repository wrote.
 func (p *idp) joseSign(t *testing.T, claims map[string]any) string {
 	t.Helper()
+	return p.joseSignTyp(t, "JWT", claims)
+}
+
+// joseSignAccess signs an access token (RFC 9068, typ at+jwt).
+func (p *idp) joseSignAccess(t *testing.T, claims map[string]any) string {
+	t.Helper()
+	return p.joseSignTyp(t, "at+jwt", claims)
+}
+
+func (p *idp) joseSignTyp(t *testing.T, typ string, claims map[string]any) string {
+	t.Helper()
 	sig, err := jose.NewSigner(jose.SigningKey{Algorithm: jose.RS256, Key: p.key},
-		(&jose.SignerOptions{}).WithType("JWT").WithHeader("kid", "k1"))
+		(&jose.SignerOptions{}).WithType(jose.ContentType(typ)).WithHeader("kid", "k1"))
 	if err != nil {
 		t.Fatal(err)
 	}

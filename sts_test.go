@@ -74,6 +74,9 @@ func stsConfig(t *testing.T, p *idp, oidc, serve string) string {
 	dir := t.TempDir()
 	photos := image(t, dir, "photos.img", map[string]string{"/holiday.txt": "a beach"})
 	vault := image(t, dir, "vault.img", map[string]string{"/key.txt": "other-pc only"})
+	if !strings.Contains(oidc, "client_id") {
+		oidc += "\n  client_id = \"app\""
+	}
 	return fmt.Sprintf(`
 name = "TESTFS"
 oidc {
@@ -224,6 +227,20 @@ func TestSTS_AWSSDKIsTheJudge(t *testing.T) {
 		tokenFunc(func() string { return p.personToken(t, "alice@univ-example.fr") }))
 	if _, err := person.Retrieve(ctx); err != nil {
 		t.Errorf("a person named by a rule: %v", err)
+	}
+}
+
+// With the login client named in the oidc block, a token addressed to it as
+// well as to this server is an ID token and buys nothing, whatever its claims.
+func TestSTS_ATokenAddressedToTheLoginClientIsRefused(t *testing.T) {
+	p := newIDP(t)
+	r := start(t, stsConfig(t, p, `client_id = "spa"`, ""))
+	if _, why := credsFor(t, r, assume(p.machineToken(t, "winpc-17", nil))); why != "" {
+		t.Fatalf("CONTROL: %s", why)
+	}
+	both := p.machineToken(t, "winpc-17", func(c map[string]any) { c["aud"] = []string{"fileshare", "spa"} })
+	if c, _ := credsFor(t, r, assume(both)); c != nil {
+		t.Error("a token also addressed to the login client was ACCEPTED")
 	}
 }
 
@@ -574,6 +591,7 @@ user "alice" { password_file = %q }
 oidc {
   issuer   = %q
   audience = "fileshare"
+  client_id = "app"
 }
 share "photos" {
   image = %q
@@ -629,7 +647,7 @@ func TestSTS_ConfigurationRefusals(t *testing.T) {
 		_, err := loadConfig([]string{write(t, t.TempDir(), "c.hcl", body)})
 		return err
 	}
-	oidcBlock := fmt.Sprintf("oidc {\n issuer = %q\n audience = \"fileshare\"\n}\n", p.URL)
+	oidcBlock := fmt.Sprintf("oidc {\n issuer = %q\n audience = \"fileshare\"\n client_id = \"app\"\n}\n", p.URL)
 	share := fmt.Sprintf("share \"x\" {\n image = %q\n allow = [\"oidc:user:m\"]\n}\n", img)
 	for name, c := range map[string]struct{ body, want string }{
 		"static keys off and no sts": {oidcBlock + share + `serve "s3" {

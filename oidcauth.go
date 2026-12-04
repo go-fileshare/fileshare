@@ -6,6 +6,7 @@ import (
 	"context"
 	"fmt"
 	"net/http"
+	"slices"
 	"strings"
 	"time"
 
@@ -52,6 +53,36 @@ func openOIDCType(b *oidcBlock, typ string) (*oidc.Verifier, error) {
 	})
 }
 
+// idTokenSign names the claim that makes a verified token an ID token, or "".
+// An ID token (OpenID Connect Core 3.1.3.6, 3.3.2.11) carries the login's
+// "nonce", and "at_hash" or "c_hash" tying it to the access token or code issued
+// beside it; an access token (RFC 9068 2.2) has none of them. A token is proof
+// of a login for the client that asked, not a credential for this server, and
+// the "typ" header cannot tell them apart where a provider types both "JWT".
+func idTokenSign(tok *oidc.Token) string {
+	for _, name := range []string{"nonce", "at_hash", "c_hash"} {
+		if tok.Has(name) {
+			return name
+		}
+	}
+	return ""
+}
+
+// loginClientAddressed says a token is also addressed to the OAuth client that
+// logs people in: what an ID token is, and what an access token for a RESOURCE
+// is not. It applies only when a client_id is configured, and distinct from the
+// audience this server answers to (the same string would refuse every token).
+func loginClientAddressed(tok *oidc.Token, clientID, audience string) bool {
+	return clientID != "" && clientID != audience && slices.Contains(tok.Audience(), clientID)
+}
+
+// lacksScope says a token carries neither "scope" (RFC 9068 2.2.3, a string)
+// nor "scp" (Microsoft Entra, an array): what every access token a provider
+// mints for a client has, and an ID token never does. It is the check that
+// stands behind the access_token_typ = "JWT" opt-in, where the "typ" header
+// cannot tell the two apart and nonce, at_hash and c_hash may all be absent.
+func lacksScope(tok *oidc.Token) bool { return !tok.Has("scope") && !tok.Has("scp") }
+
 // bearer is the person a request's token is about, or "" and a reason.
 //
 // The reason goes to the server's own output. A client that sent a token this
@@ -77,6 +108,14 @@ func (s *server) tokenPrincipal(ctx context.Context, v *oidc.Verifier, raw strin
 	tok, err := v.Verify(ctx, raw)
 	if err != nil {
 		fmt.Fprintf(s.out, "a token was refused: %v\n", err)
+		return principal{}, nil, false
+	}
+	if sign := idTokenSign(tok); sign != "" {
+		fmt.Fprintf(s.out, "a token was refused: it is an ID token (%s), not an access token\n", sign)
+		return principal{}, nil, false
+	}
+	if b := s.cfg.OIDC; b != nil && loginClientAddressed(tok, b.ClientID, b.Audience) {
+		fmt.Fprintf(s.out, "a token was refused: it is also addressed to the login client_id, so it is an ID token, not an access token\n")
 		return principal{}, nil, false
 	}
 	name := tok.Username()

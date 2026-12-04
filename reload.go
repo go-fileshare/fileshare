@@ -251,6 +251,7 @@ func (s *server) setPeople(who map[string]*directory.Identity) {
 	s.whoMu.Lock()
 	s.who = who
 	s.whoMu.Unlock()
+	s.seedRefusals(who)
 }
 
 // reloadStats counts reloads by what they did.

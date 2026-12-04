@@ -23,5 +23,7 @@ func sqliteWith(t *testing.T, dir, schema string) string {
 	if _, err := db.Exec(schema); err != nil {
 		t.Fatal(err)
 	}
-	return write(t, dir, "dsn", path+"\n")
+	// A reader waits for a writer instead of failing with SQLITE_BUSY: on a slow
+	// runner (qemu) a test that adds a person while a process reads fails otherwise.
+	return write(t, dir, "dsn", path+"?_pragma=busy_timeout(10000)&_pragma=journal_mode(wal)\n")
 }

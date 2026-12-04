@@ -170,7 +170,11 @@ func (b *byUser) authenticated(w http.ResponseWriter, r *http.Request) (principa
 	// server holds, or a question asked of a directory that holds it and will
 	// not give it up. Either way it is constant-time where a comparison is
 	// what happens.
-	if user, password, ok := r.BasicAuth(); ok && b.server.matches(user, password) {
+	user, ok, refused := b.server.basicLogin(w, r)
+	if refused {
+		return principal{}, false
+	}
+	if ok {
 		return local(user), true
 	}
 	b.server.challenge(w)
@@ -193,8 +197,11 @@ func (s *server) webdavIndex(served []*share) http.HandlerFunc {
 		if s.declaresPeople() || s.oidc != nil {
 			u, ok := s.bearer(r)
 			if !ok {
-				name, pw, basic := r.BasicAuth()
-				ok = basic && s.matches(name, pw)
+				name, basicOK, refused := s.basicLogin(w, r)
+				if refused {
+					return
+				}
+				ok = basicOK
 				u = local(name)
 			}
 			if !ok {

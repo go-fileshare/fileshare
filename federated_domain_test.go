@@ -28,6 +28,7 @@ name = "TESTFS"
 oidc {
   issuer      = %q
   audience    = "fileshare"
+  client_id    = "app"
   ssh_ca_file = %q
   domains     = ["univ-example.fr", "Partner.EDU"]
 }

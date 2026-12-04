@@ -253,12 +253,12 @@ func (t *authThrottle) admit(src, name, key string) (release func(), ok bool) {
 	t.pmu.Lock()
 	defer t.pmu.Unlock()
 	if t.wsrc[src] >= basicWaitersPerSource || t.wpair[pk] >= basicWaitersPerPair || t.wnet[nk] >= basicWaitersPerNet {
-		return nil, false
+		return func() {}, false
 	}
 	placed := t.holdLocked(key)
 	if !placed {
 		if t.loose >= basicWaitersLoose {
-			return nil, false
+			return func() {}, false
 		}
 		t.loose++
 	}

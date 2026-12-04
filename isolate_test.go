@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"database/sql"
 	"fmt"
 	"os"
 	"os/exec"
@@ -172,9 +173,18 @@ func TestIsolatedForReal(t *testing.T) {
 	}
 
 	img := image(t, dir, "public.img", map[string]string{"/greeting.txt": "hello"})
-	pw := write(t, dir, "alice.pw", "hunter2\n")
+	// The people are in a database the test changes under the running children:
+	// a SIGHUP makes a child read it again.
+	dsn := sqliteWith(t, dir, `
+create table staff (login text primary key, secret text);
+insert into staff values ('alice', 'hunter2');
+`)
 	cfgPath := write(t, dir, "c.hcl", fmt.Sprintf(`
-user "alice" { password_file = %q }
+users "sql" {
+  driver   = "sqlite"
+  dsn_file = %q
+  users    = "select login, secret from staff"
+}
 
 share "public" {
   image     = %q
@@ -182,7 +192,7 @@ share "public" {
 }
 
 serve %q { addr = "127.0.0.1:0" }
-`, hclPath(pw), hclPath(img), auth.name, auth.name))
+`, hclPath(dsn), hclPath(img), auth.name, auth.name))
 
 	cfg, err := loadConfig([]string{cfgPath})
 	if err != nil {
@@ -244,29 +254,38 @@ serve %q { addr = "127.0.0.1:0" }
 	// dying. A parent that stopped, or a child that was killed, would end the
 	// run and put an error on done.
 	if runtime.GOOS != "windows" {
-		// The child has announced itself (a second line for the protocol, after
-		// the parent's) once it is past its start-up; the pause lets it install
-		// its own handler, which comes a few instructions later.
-		for end := time.Now().Add(20 * time.Second); time.Now().Before(end); time.Sleep(50 * time.Millisecond) {
-			b, _ := os.ReadFile(out.Name())
-			lines := 0
-			for _, l := range strings.Split(string(b), "\n") {
-				if f := strings.Fields(l); len(f) > 0 && f[0] == auth.name {
-					lines++
-				}
-			}
-			if lines >= 2 {
-				break
-			}
-		}
-		time.Sleep(500 * time.Millisecond)
-		if err := hangUpSelf(); err != nil {
+		// No pause and no guess about the child's progress: the parent forwards a
+		// SIGHUP only to a child that has said it is ready, and holds it for the
+		// others (several held ones are one). The HUP sent at start-up above and
+		// those below, each after a person is added, must all leave the run going,
+		// and the child must come to reload: whichever of them it is ready for
+		// finds somebody new.
+		db, err := sql.Open("sqlite", strings.TrimSpace(readFile(t, dsn)))
+		if err != nil {
 			t.Fatal(err)
 		}
-		select {
-		case err := <-done:
-			t.Fatalf("SIGHUP stopped the parent: %v", err)
-		case <-time.After(1500 * time.Millisecond):
+		defer db.Close()
+		reloaded := false
+		limit := time.Now().Add(20 * time.Second)
+		for i := 0; time.Now().Before(limit) && !reloaded; i++ {
+			if _, err := db.Exec(fmt.Sprintf(`insert into staff values ('bob%d', 'swordfish')`, i)); err != nil {
+				t.Fatal(err)
+			}
+			if err := hangUpSelf(); err != nil {
+				t.Fatal(err)
+			}
+			time.Sleep(100 * time.Millisecond)
+			select {
+			case err := <-done:
+				t.Fatalf("SIGHUP stopped the parent: %v", err)
+			default:
+			}
+			b, _ := os.ReadFile(out.Name())
+			reloaded = strings.Contains(string(b), "added bob")
+		}
+		if !reloaded {
+			b, _ := os.ReadFile(out.Name())
+			t.Errorf("the child did not reload after SIGHUP:\n%s", b)
 		}
 		waitFor(t, addr)
 	}

@@ -13,7 +13,6 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-	"time"
 
 	"github.com/spf13/cobra"
 )
@@ -98,13 +97,9 @@ var childExe = os.Executable
 //
 // The parent binds so that a privileged port works with children that are not
 // privileged -- and so that a child that dies cannot take the port with it.
-// isolateSettle is how long after the last child started the parent waits
-// before it forwards a SIGHUP; isolateAfterStart runs after each child starts
-// (a test sends a signal from it).
-var (
-	isolateSettle     = time.Second
-	isolateAfterStart = func() {}
-)
+// isolateAfterStart runs after each child starts (a test sends a signal from
+// it).
+var isolateAfterStart = func() {}
 
 func runIsolated(ctx context.Context, cfg *config, out *os.File, files []string) error {
 	if cfg.SSF != nil {
@@ -129,6 +124,8 @@ func runIsolated(ctx context.Context, cfg *config, out *os.File, files []string)
 		ln  net.Listener
 	}
 	var children []child
+	// ready receives the index of each child that has said it takes SIGHUP.
+	ready := make(chan int, len(cfg.Serves))
 	stopAll := func() {
 		for _, c := range children {
 			if c.cmd.Process != nil {
@@ -173,10 +170,16 @@ func runIsolated(ctx context.Context, cfg *config, out *os.File, files []string)
 			stopAll()
 			return fmt.Errorf("%s: %w", b.Protocol, err)
 		}
+		readyEnd, err := passReady(cmd)
+		if err != nil {
+			stopAll()
+			return fmt.Errorf("%s: %w", b.Protocol, err)
+		}
 		if err := cmd.Start(); err != nil {
 			stopAll()
 			return fmt.Errorf("%s: %w", b.Protocol, err)
 		}
+		watchReady(cmd, readyEnd, len(children), ready)
 		fmt.Fprintf(out, "%-6s on %s — process %d, serving %s\n",
 			b.Protocol, ln.Addr(), cmd.Process.Pid, list(sharesForChild(cfg, p)))
 		children = append(children, child{p, cmd, ln})
@@ -204,18 +207,26 @@ func runIsolated(ctx context.Context, cfg *config, out *os.File, files []string)
 		}(c)
 	}
 	// The parent hands SIGHUP on, so each child reads its directory again as a
-	// server run without --isolate does. A child installs its own handler a few
-	// instructions after it starts, and until then the signal would end it: none
-	// is forwarded before the children have had isolateSettle to get there.
-	var settled <-chan time.Time = time.After(isolateSettle)
-	var reload <-chan struct{}
+	// server run without --isolate does. Until a child takes the signal as a
+	// reload it would be ended by it: a SIGHUP is forwarded only to a child that
+	// has said it is ready (one byte on a pipe), and held for the others. No timer.
+	isReady := make([]bool, len(children))
+	held := make([]bool, len(children))
 	for {
 		select {
-		case <-settled:
-			settled, reload = nil, hup
-		case <-reload:
-			for _, c := range children {
-				signalReload(c.cmd.Process)
+		case i := <-ready:
+			isReady[i] = true
+			if held[i] {
+				held[i] = false
+				signalReload(children[i].cmd.Process)
+			}
+		case <-hup:
+			for i, c := range children {
+				if isReady[i] {
+					signalReload(c.cmd.Process)
+				} else {
+					held[i] = true
+				}
 			}
 		case <-ctx.Done():
 			stopAll()
@@ -334,6 +345,7 @@ func newServeOneCmd(o *options) *cobra.Command {
 			// bound: the same generation (TLS wrapping, panic recovery), directory
 			// reload, and CRL/KRL refresh -- not a bare protocol serve.
 			srv.inherited = []net.Listener{ln}
+			srv.hupReady = signalChildReady
 			return srv.run(ctx, cfg)
 		},
 	}

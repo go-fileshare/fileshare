@@ -137,6 +137,8 @@ type authThrottle struct {
 	waiting atomic.Int64
 	pmu     sync.Mutex
 	pending map[string]int
+	// seen holds the (source, name) pairs that have logged in successfully.
+	seen map[string]struct{}
 }
 
 func newAuthThrottle(now func() time.Time) *authThrottle {
@@ -147,6 +149,7 @@ func newAuthThrottle(now func() time.Time) *authThrottle {
 		name: newFailTable(now, 0, basicTable),
 
 		pending: map[string]int{},
+		seen:    map[string]struct{}{},
 	}
 }
 
@@ -260,6 +263,15 @@ func (t *authThrottle) fail(src, name string) {
 	t.name.add(nameKey(name))
 }
 
+// failOwn counts a refusal that may be a person's policy and not a guess (a
+// HEAD answered 403, whose reason cannot be read): against this source and this
+// source as this name only, so that it never reaches a neighbour through the
+// network wall or the name's delay.
+func (t *authThrottle) failOwn(src, name string) {
+	t.src.add(src)
+	t.pair.add(pairKey(src, name))
+}
+
 // throttle is the server's, made on first use.
 func (s *server) throttle() *authThrottle {
 	s.basicOnce.Do(func() { s.basic = newAuthThrottle(time.Now) })
@@ -286,16 +298,82 @@ func (s *server) basicLogin(w http.ResponseWriter, r *http.Request) (name string
 		refuseThrottled(w)
 		return name, false, true
 	}
-	// Verified first: a right password is answered at once, whatever strangers
-	// have failed as this name. Only a failure is made to wait.
-	if s.matches(name, password) {
+	// Verified first. A source that has logged in as this name before is
+	// answered at once, whatever strangers have failed as it. Any other source
+	// waits for its answer, right or wrong, so that the speed of an answer
+	// tells a guesser nothing and hanging up early gains nothing.
+	ctx := r.Context()
+	if s.matchesCtx(ctx, name, password) {
+		if t.known(src, name) {
+			return name, true, false
+		}
+		switch t.stranger(ctx, src, name) {
+		case strangerRefused:
+			refuseThrottled(w)
+			return name, false, true
+		case strangerLeft:
+			return name, false, false
+		}
+		t.remember(src, name)
 		return name, true, false
 	}
-	if !t.failed(r.Context(), src, name) {
+	if !t.failed(ctx, src, name) {
 		refuseThrottled(w)
 		return name, false, true
 	}
 	return name, false, false
+}
+
+// What waiting for a right password from a source not known as that name came to.
+const (
+	strangerServed  = iota // waited out: the password is accepted
+	strangerRefused        // too many already wait: 429, as for a failure
+	strangerLeft           // the client hung up first: nothing is accepted
+)
+
+// stranger makes a right password from a source that has never logged in as
+// this name wait as long as a wrong one would, and counts a client that hangs
+// up first as a failure, so that neither the speed of the answer nor the count
+// left behind tells right from wrong. It never refuses for good: the wait is
+// bounded (basicDelayMax) and a known source is not delayed at all.
+func (t *authThrottle) stranger(ctx context.Context, src, name string) int {
+	key := nameKey(name)
+	d := delayFor(t.name.count(key) + 1) // what a failure of this name would wait
+	if d > 0 {
+		if !t.hold(key) {
+			return strangerRefused
+		}
+		defer t.release(key)
+		throttleSleep(ctx, d)
+	}
+	if ctx.Err() != nil {
+		t.fail(src, name)
+		return strangerLeft
+	}
+	return strangerServed
+}
+
+// known says whether this source has logged in as this name before.
+func (t *authThrottle) known(src, name string) bool {
+	t.pmu.Lock()
+	defer t.pmu.Unlock()
+	_, ok := t.seen[pairKey(src, name)]
+	return ok
+}
+
+// remember keeps a source that has logged in as this name; a full table drops
+// an arbitrary entry. Only a right password gets here.
+func (t *authThrottle) remember(src, name string) {
+	t.pmu.Lock()
+	defer t.pmu.Unlock()
+	k := pairKey(src, name)
+	if _, ok := t.seen[k]; !ok && len(t.seen) >= basicTable {
+		for old := range t.seen {
+			delete(t.seen, old)
+			break
+		}
+	}
+	t.seen[k] = struct{}{}
 }
 
 // proxiesFor is the trusted_proxies of the protocol's serve block.
@@ -317,6 +395,10 @@ type refusalTimes struct {
 // refusalUnseeded is what a source nobody has been refused by yet is assumed to
 // take: a bind over a network or a slow hash, not the nothing of a map lookup.
 const refusalUnseeded = 20 * time.Millisecond
+
+// refusalFloorMax bounds the floor: one slow directory must not make every
+// failed login hold its request that long.
+const refusalFloorMax = 5 * time.Second
 
 func (t *refusalTimes) learn(where string, d time.Duration) {
 	t.mu.Lock()
@@ -348,7 +430,7 @@ func (t *refusalTimes) floor() time.Duration {
 	for _, v := range t.avg {
 		d = max(d, v)
 	}
-	return d
+	return min(d, refusalFloorMax)
 }
 
 func (t *refusalTimes) of(where string) time.Duration {

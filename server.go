@@ -48,7 +48,9 @@ type server struct {
 	// inherited are the listeners a launcher bound, one per serve block in
 	// order; nil binds them here.
 	inherited []net.Listener
-	name      string
+	// hupReady, when set, is called once the process takes SIGHUP as a reload.
+	hupReady func()
+	name     string
 	// shares is replaced whole when the admin API changes them, and read
 	// through currentShares; a *share is never modified once it is here.
 	sharesMu sync.RWMutex
@@ -764,6 +766,11 @@ func (s *server) ntKey(user string) ([]byte, bool) {
 // matches answers the question HTTP Basic asks, which anything holding a hash
 // -- or a directory that will bind -- can answer.
 func (s *server) matches(user, password string) bool {
+	return s.matchesCtx(context.Background(), user, password)
+}
+
+// matchesCtx is matches whose padding of a failure ends with the request.
+func (s *server) matchesCtx(ctx context.Context, user, password string) bool {
 	id, ok := s.person(user)
 	if !ok {
 		// An unknown name costs what a refused known one costs: how long a
@@ -779,7 +786,7 @@ func (s *server) matches(user, password string) bool {
 		// Every failure takes the same: whichever source holds a name, how long
 		// its refusal took must not say where it lives.
 		if pad := s.refusals.floor() - took; pad > 0 {
-			padSleep(pad)
+			padSleep(ctx, pad)
 		}
 	}
 	return err == nil
@@ -789,7 +796,7 @@ func (s *server) matches(user, password string) bool {
 // is how a known one is brought up to it. Variables so a test can see them.
 var (
 	dummySleep = time.Sleep
-	padSleep   = time.Sleep
+	padSleep   = realThrottleSleep
 )
 
 // seedRefusals measures, once per source of people the configuration file
@@ -923,7 +930,11 @@ func (s *server) run(ctx context.Context, cfg *config) error {
 	every, _ := cfg.reloadEvery()
 	stopReload := make(chan struct{})
 	defer close(stopReload)
-	go s.reloadLoop(every, hangups(stopReload), stopReload)
+	hup := hangups(stopReload)
+	if s.hupReady != nil {
+		s.hupReady() // from here a SIGHUP reloads: the parent may forward one
+	}
+	go s.reloadLoop(every, hup, stopReload)
 	for _, l := range s.revocationLists() {
 		go l.run(stopReload)
 	}

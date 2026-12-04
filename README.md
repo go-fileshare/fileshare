@@ -1756,17 +1756,26 @@ protocol, what is encrypted and what is in the clear on purpose.
 signature checks count a source's own failures: 30 failed attempts from one
 address (an IPv6 address counts as its /64) in the window, or 10 for one
 (address, name) pair, are answered `429` with `Retry-After: 60` (an S3 request
-counts when its signature failed; a HEAD refused with 403 counts, since its
-answer has no body to tell a bad signature from a policy: the price is that a
-client whose HEADs a policy keeps denying can fill its own allowance, never
-anybody else's). Failures from one /24 (IPv4) or
-/48 (IPv6) in the window past 300 refuse the whole range. On WebDAV Basic, a
-name that is being guessed from anywhere makes the answer to a WRONG password
-wait (none for 10 failures in a minute, then 200 ms doubling to 30 s): the
-password is checked first, so the right one is answered at once whoever has
-failed as that person, and nobody can lock a person out by failing as them. At
-most 4096 failures wait at once, 64 per name, and past that a failure is
-refused (`429`), never answered at once. S3 signature checks have no such
+counts when its signature failed; a HEAD refused with 403 counts against that
+address and that (address, name) pair ONLY, since its answer has no body to
+tell a bad signature from a policy: it never counts toward the /24 or /48
+wall or the name's delay. The price is that every client behind one shared
+address, such as a NAT or a proxy not listed in `trusted_proxies`, shares that
+address's allowance, so HEADs a policy keeps denying can fill it for the others
+behind the same address, and for no other address). Failures from one /24
+(IPv4) or /48 (IPv6) in the window past 300 refuse the whole range. **The
+per-source and per-network walls are the real bound on guessing**; the name's
+delay only slows. On WebDAV Basic, a name that is being guessed from anywhere
+makes the answer to a WRONG password wait (none for 10 failures in a minute,
+then 200 ms doubling to 30 s), and nobody can lock a person out by failing as
+them. A source that has NEVER logged in as that name (this process remembers
+up to 10000 such pairs) waits the same time even with the RIGHT password, so a
+guesser gains nothing by hanging up early or by reading the speed of an answer;
+a source that has logged in as that name before is answered at once. That wait
+is bounded (at most 30 s), a request that hangs up stops waiting, and a place
+that finds the house full (at most 4096 waiting at once, 64 per name) is
+refused with `429`, never answered at once. The padding of a failed login
+ends with the request and is capped at 5 s. S3 signature checks have no name
 wait, only the walls above. A table that fills makes room for a new source by
 dropping the least-failing entries it samples, so a flood of one-off sources
 cannot hide the next one. Behind a proxy every client is one address: name the

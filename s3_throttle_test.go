@@ -5,9 +5,11 @@
 package main
 
 import (
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"testing"
+	"time"
 )
 
 // Only a 403 whose error code is about the key or the signature is a guess.
@@ -33,17 +35,53 @@ func TestSigWatchCountsOnlySignatureRefusals(t *testing.T) {
 	}
 }
 
-// A HEAD is answered without a body, so every 403 to one counts; anything else
-// does not.
-func TestSigWatchCountsAHeadRefusal(t *testing.T) {
-	for status, want := range map[int]bool{
-		http.StatusForbidden: true, http.StatusOK: false, http.StatusNotFound: false,
-	} {
+// A HEAD's answer has no body to read a reason from, so it is never a proven
+// guess: the caller counts its 403 against its own source and pair only.
+func TestSigWatchNeverProvesAHeadGuess(t *testing.T) {
+	for _, status := range []int{http.StatusForbidden, http.StatusOK, http.StatusNotFound} {
 		w := &sigWatch{ResponseWriter: httptest.NewRecorder(), head: true}
 		w.WriteHeader(status)
-		if got := w.badSignature(); got != want {
-			t.Errorf("HEAD %d: %v, want %v", status, got, want)
+		// Even a body that names a bad signature is not believed on a HEAD.
+		w.Write([]byte("<Code>SignatureDoesNotMatch</Code>"))
+		if w.badSignature() {
+			t.Errorf("HEAD %d is called a bad signature", status)
 		}
+	}
+}
+
+// HEAD 403s from many addresses of one /24, each far under its own limits, never
+// refuse a neighbour: they weigh on the source and the pair, not on the network
+// wall or the name. A proven guess (fail) does reach the network.
+func TestHeadRefusalsNeverReachTheNeighbours(t *testing.T) {
+	th := newAuthThrottle(time.Now)
+	for h := 1; h <= 100; h++ {
+		src := fmt.Sprintf("10.9.8.%d", h)
+		for i := 0; i < basicFailsPerPair-1; i++ {
+			th.failOwn(src, "alice")
+		}
+	}
+	if th.blocked("10.9.8.200", "alice") || th.blocked("10.9.8.200", "bob") {
+		t.Error("HEAD refusals from neighbours refused a source that did none")
+	}
+	if got := th.name.count(nameKey("alice")); got != 0 {
+		t.Errorf("HEAD refusals slowed the name: %d", got)
+	}
+	// The same source is still bounded by its own count.
+	for i := 0; i < basicFailsPerPair; i++ {
+		th.failOwn("10.9.8.201", "alice")
+	}
+	if !th.blocked("10.9.8.201", "alice") {
+		t.Error("a source that keeps being refused is not bounded by its own count")
+	}
+	// Proven guesses do count for the range.
+	for h := 1; h <= 100; h++ {
+		src := fmt.Sprintf("10.9.7.%d", h)
+		for i := 0; i < basicFailsPerPair-1; i++ {
+			th.fail(src, "alice")
+		}
+	}
+	if !th.blocked("10.9.7.200", "bob") {
+		t.Error("proven guesses from a whole range did not refuse the range")
 	}
 }
 

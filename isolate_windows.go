@@ -20,6 +20,15 @@ func passListener(cmd *exec.Cmd, ln net.Listener) error {
 	return ln.Close()
 }
 
+// There is no SIGHUP to forward on Windows: every child counts as ready.
+type readyPipe struct{}
+
+func passReady(*exec.Cmd) (*readyPipe, error) { return nil, nil }
+
+func watchReady(_ *exec.Cmd, _ *readyPipe, index int, ready chan<- int) { ready <- index }
+
+func signalChildReady() {}
+
 func inheritedListener(addr string) (net.Listener, error) {
 	return net.Listen("tcp", addr)
 }

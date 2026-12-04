@@ -5,6 +5,7 @@
 package main
 
 import (
+	"context"
 	"fmt"
 	"io"
 	"net/http"
@@ -201,8 +202,8 @@ func TestUnknownUserDoesTheSameWorkWithoutTouchingAnAccount(t *testing.T) {
 	s := &server{who: map[string]*directory.Identity{"eli": known}}
 	var slept, padded []time.Duration
 	dummySleep = func(d time.Duration) { slept = append(slept, d) }
-	padSleep = func(d time.Duration) { padded = append(padded, d) }
-	t.Cleanup(func() { dummySleep, padSleep = time.Sleep, time.Sleep })
+	padSleep = func(_ context.Context, d time.Duration) { padded = append(padded, d) }
+	t.Cleanup(func() { dummySleep, padSleep = time.Sleep, realThrottleSleep })
 
 	if s.matches("eli", "x") {
 		t.Fatal("a wrong password matched")

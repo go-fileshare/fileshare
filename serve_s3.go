@@ -112,7 +112,12 @@ func (h *s3ByUser) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	watch := &sigWatch{ResponseWriter: w, head: r.Method == http.MethodHead}
 	srv.ServeHTTP(watch, r)
-	if watch.badSignature() {
+	switch {
+	case watch.head && watch.status == http.StatusForbidden:
+		// The reason of a HEAD's 403 cannot be read, so it may be a policy:
+		// counted against this source and pair, never the network or the name.
+		t.failOwn(src, user)
+	case watch.badSignature():
 		t.fail(src, user)
 	}
 }
@@ -152,12 +157,10 @@ func (w *sigWatch) Unwrap() http.ResponseWriter { return w.ResponseWriter }
 
 func (w *sigWatch) badSignature() bool {
 	// A HEAD is answered without a body, so the reason cannot be read: every 403
-	// to one counts. The library has no hook that says the signature failed, and
-	// a HEAD with a wrong signature must not be a free guess. The cost is that a
-	// HEAD a policy denies is counted too, like a failed login: the pair limit
-	// is per minute and per source.
+	// to one is counted by the caller against its own source and pair only
+	// (failOwn): a policy denial must never weigh on a neighbour.
 	if w.head {
-		return w.status == http.StatusForbidden
+		return false
 	}
 	// body is only ever filled on a 403 (Write), so an empty one is any other answer.
 	body := string(w.body)

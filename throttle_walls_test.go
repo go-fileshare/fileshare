@@ -123,13 +123,15 @@ func TestANameBeingGuessedIsDelayedNotRefused(t *testing.T) {
 	}
 }
 
-// Whoever failed as alice, her RIGHT password is answered at once: the
-// password is verified before anything waits, and only a failure is delayed.
-func TestTheRightPasswordIsNeverDelayed(t *testing.T) {
+// aliceServer is a server whose alice has the password "right", a throttle
+// that 20 strangers have failed as alice through, and a login that says what
+// came of it: the status, and whether the request was cancelled first.
+func aliceServer(t *testing.T) (th *authThrottle, login func(src, pw string, hungUp bool) int, slept *[]time.Duration) {
+	t.Helper()
 	now := time.Unix(1e9, 0)
-	th := newAuthThrottle(func() time.Time { return now })
-	var slept []time.Duration
-	throttleSleep = func(_ context.Context, d time.Duration) { slept = append(slept, d) }
+	th = newAuthThrottle(func() time.Time { return now })
+	slept = new([]time.Duration)
+	throttleSleep = func(_ context.Context, d time.Duration) { *slept = append(*slept, d) }
 	t.Cleanup(func() { throttleSleep = realThrottleSleep })
 	for i := 0; i < 20; i++ {
 		th.fail(fmt.Sprintf("192.0.%d.1", i), "alice")
@@ -142,9 +144,14 @@ func TestTheRightPasswordIsNeverDelayed(t *testing.T) {
 			return directory.ErrWrongPassword
 		}))}}
 	s.basicOnce.Do(func() { s.basic = th })
-	get := func(pw string) int {
+	login = func(src, pw string, hungUp bool) int {
 		r := httptest.NewRequest(http.MethodGet, "/", nil)
-		r.RemoteAddr = "198.51.100.9:1234"
+		if hungUp {
+			ctx, cancel := context.WithCancel(r.Context())
+			cancel()
+			r = r.WithContext(ctx)
+		}
+		r.RemoteAddr = src + ":1234"
 		r.SetBasicAuth("alice", pw)
 		w := httptest.NewRecorder()
 		if _, ok, refused := s.basicLogin(w, r); refused {
@@ -154,11 +161,94 @@ func TestTheRightPasswordIsNeverDelayed(t *testing.T) {
 		}
 		return http.StatusUnauthorized
 	}
-	if c := get("right"); c != http.StatusOK || len(slept) != 0 {
-		t.Fatalf("the right password after 20 foreign failures: %d, waits %v", c, slept)
+	return th, login, slept
+}
+
+// A source that has logged in as alice before is answered at once, whoever
+// has failed as her since: the right password of a known source never waits.
+func TestTheRightPasswordOfAKnownSourceIsNeverDelayed(t *testing.T) {
+	th, login, slept := aliceServer(t)
+	th.remember("198.51.100.9", "ALICE")
+	if c := login("198.51.100.9", "right", false); c != http.StatusOK || len(*slept) != 0 {
+		t.Fatalf("a known source after 20 foreign failures: %d, waits %v", c, *slept)
 	}
-	if c := get("wrong"); c != http.StatusUnauthorized || len(slept) != 1 {
-		t.Errorf("a wrong password: %d, waits %v, want 401 after one wait", c, slept)
+	if c := login("198.51.100.9", "wrong", false); c != http.StatusUnauthorized || len(*slept) != 1 {
+		t.Errorf("a wrong password: %d, waits %v, want 401 after one wait", c, *slept)
+	}
+}
+
+// A source that has never logged in as alice waits for its answer, right or
+// wrong: an instant answer no longer tells the two apart. A guesser who hangs
+// up before the wait ends is given nothing, not even the success.
+func TestASourceNotKnownWaitsWhateverThePasswordIs(t *testing.T) {
+	th, login, slept := aliceServer(t)
+	if c := login("198.51.100.5", "wrong", false); c != http.StatusUnauthorized || len(*slept) != 1 {
+		t.Fatalf("a wrong guess: %d, waits %v", c, *slept)
+	}
+	wrongWait := (*slept)[0]
+	// Hanging up early: the right guess is not accepted, and counts as a failure.
+	before := th.src.count("198.51.100.6")
+	if c := login("198.51.100.6", "right", true); c != http.StatusUnauthorized {
+		t.Fatalf("a right guess whose client hung up was accepted: %d", c)
+	}
+	if got := th.src.count("198.51.100.6"); got != before+1 {
+		t.Errorf("a hung-up right guess left %d failures, want %d", got, before+1)
+	}
+	if th.known("198.51.100.6", "alice") {
+		t.Error("a hung-up right guess made its source known")
+	}
+	if len(*slept) != 2 || (*slept)[1] != wrongWait {
+		t.Errorf("a right guess waited %v, a wrong one %v", *slept, wrongWait)
+	}
+	// Staying: it waits as long as a wrong one did, is accepted, and is known now.
+	if c := login("198.51.100.7", "right", false); c != http.StatusOK || len(*slept) != 3 || (*slept)[2] != wrongWait {
+		t.Fatalf("a right guess that stayed: %d, waits %v (a wrong one waited %v)", c, *slept, wrongWait)
+	}
+	if c := login("198.51.100.7", "right", false); c != http.StatusOK || len(*slept) != 3 {
+		t.Errorf("the second login of a known source: %d, waits %v", c, *slept)
+	}
+}
+
+// A full house refuses a stranger's right password as it refuses a failure.
+func TestAFullHouseRefusesAStrangersRightPassword(t *testing.T) {
+	th, login, slept := aliceServer(t)
+	th.waiting.Store(basicDelayHolders)
+	if c := login("198.51.100.8", "right", false); c != http.StatusTooManyRequests || len(*slept) != 0 {
+		t.Errorf("a stranger past the house: %d, waits %v", c, *slept)
+	}
+	if th.known("198.51.100.8", "alice") {
+		t.Error("a refused login made its source known")
+	}
+}
+
+// The padding of a failure ends with the request, and the floor it pads to is
+// bounded, so one slow directory cannot make failed logins hold their requests.
+func TestThePadOfAFailureEndsWithTheRequestAndTheFloorIsBounded(t *testing.T) {
+	s := &server{who: map[string]*directory.Identity{"eli": directory.NewIdentity("eli",
+		directory.WithVerifier(func(string) error { return directory.ErrWrongPassword }))}}
+	s.refusals.learn("slow", time.Hour)
+	if f := s.refusals.floor(); f != refusalFloorMax {
+		t.Fatalf("floor = %v, want the bound %v", f, refusalFloorMax)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	start := time.Now()
+	if s.matchesCtx(ctx, "eli", "x") {
+		t.Fatal("a wrong password matched")
+	}
+	if took := time.Since(start); took > refusalFloorMax/2 {
+		t.Errorf("a cancelled request was held %v by the pad", took)
+	}
+}
+
+// The table of known sources is bounded.
+func TestKnownSourcesAreBounded(t *testing.T) {
+	th := newAuthThrottle(time.Now)
+	for i := 0; i < basicTable+10; i++ {
+		th.remember(fmt.Sprintf("10.%d.%d.1", i/256, i%256), "alice")
+	}
+	if len(th.seen) > basicTable {
+		t.Errorf("%d known pairs, bound %d", len(th.seen), basicTable)
 	}
 }
 

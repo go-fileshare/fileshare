@@ -2,7 +2,6 @@ package main
 
 import (
 	"context"
-	"database/sql"
 	"fmt"
 	"os"
 	"os/exec"
@@ -13,6 +12,15 @@ import (
 	"testing"
 	"time"
 )
+
+// isolatedPeople gives TestIsolatedForReal its people, as config text, and, when
+// the binary can read them from a database, a way to add one under the running
+// children (nil otherwise: the reload is then not asserted). The sql variant
+// replaces it in isolate_people_sql_test.go.
+var isolatedPeople = func(t *testing.T, dir string) (string, func(int) error) {
+	pw := write(t, dir, "alice.pw", "hunter2\n")
+	return fmt.Sprintf(`user "alice" { password_file = %q }`, hclPath(pw)), nil
+}
 
 // The rule that makes one process per protocol honest: a writable image
 // reached by two protocols would be two drivers over one file.
@@ -175,16 +183,9 @@ func TestIsolatedForReal(t *testing.T) {
 	img := image(t, dir, "public.img", map[string]string{"/greeting.txt": "hello"})
 	// The people are in a database the test changes under the running children:
 	// a SIGHUP makes a child read it again.
-	dsn := sqliteWith(t, dir, `
-create table staff (login text primary key, secret text);
-insert into staff values ('alice', 'hunter2');
-`)
+	people, addPerson := isolatedPeople(t, dir)
 	cfgPath := write(t, dir, "c.hcl", fmt.Sprintf(`
-users "sql" {
-  driver   = "sqlite"
-  dsn_file = %q
-  users    = "select login, secret from staff"
-}
+%s
 
 share "public" {
   image     = %q
@@ -192,7 +193,7 @@ share "public" {
 }
 
 serve %q { addr = "127.0.0.1:0" }
-`, hclPath(dsn), hclPath(img), auth.name, auth.name))
+`, people, hclPath(img), auth.name, auth.name))
 
 	cfg, err := loadConfig([]string{cfgPath})
 	if err != nil {
@@ -253,22 +254,17 @@ serve %q { addr = "127.0.0.1:0" }
 	// action ends a process) and hand it to the children, who reload instead of
 	// dying. A parent that stopped, or a child that was killed, would end the
 	// run and put an error on done.
-	if runtime.GOOS != "windows" {
+	if runtime.GOOS != "windows" && addPerson != nil {
 		// No pause and no guess about the child's progress: the parent forwards a
 		// SIGHUP only to a child that has said it is ready, and holds it for the
 		// others (several held ones are one). The HUP sent at start-up above and
 		// those below, each after a person is added, must all leave the run going,
 		// and the child must come to reload: whichever of them it is ready for
 		// finds somebody new.
-		db, err := sql.Open("sqlite", strings.TrimSpace(readFile(t, dsn)))
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer db.Close()
 		reloaded := false
 		limit := time.Now().Add(20 * time.Second)
 		for i := 0; time.Now().Before(limit) && !reloaded; i++ {
-			if _, err := db.Exec(fmt.Sprintf(`insert into staff values ('bob%d', 'swordfish')`, i)); err != nil {
+			if err := addPerson(i); err != nil {
 				t.Fatal(err)
 			}
 			if err := hangUpSelf(); err != nil {

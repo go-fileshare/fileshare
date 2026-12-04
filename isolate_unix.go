@@ -37,10 +37,13 @@ func passListener(cmd *exec.Cmd, ln net.Listener) error {
 // byte on a pipe whose write end the child inherits.
 type readyPipe struct{ r, w *os.File }
 
+// newPipe is os.Pipe, replaceable so a test can make it fail.
+var newPipe = os.Pipe
+
 // passReady gives the child the write end of a new pipe, as the next file
 // descriptor, and says which one in FILESHARE_READY.
 func passReady(cmd *exec.Cmd) (*readyPipe, error) {
-	r, w, err := os.Pipe()
+	r, w, err := newPipe()
 	if err != nil {
 		return nil, err
 	}
@@ -71,11 +74,8 @@ func watchReady(_ *exec.Cmd, p *readyPipe, index int, ready chan<- int) {
 // hand, with nothing inherited, it does nothing.
 func signalChildReady() {
 	v := os.Getenv("FILESHARE_READY")
-	if v == "" {
-		return
-	}
 	os.Unsetenv("FILESHARE_READY")
-	fd, err := strconv.Atoi(v)
+	fd, err := strconv.Atoi(v) // "" is no number: nothing was inherited
 	if err != nil || fd < 3 {
 		return
 	}

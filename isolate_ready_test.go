@@ -5,8 +5,12 @@
 package main
 
 import (
+	"context"
+	"errors"
+	"os"
 	"os/exec"
 	"strconv"
+	"strings"
 	"syscall"
 	"testing"
 	"time"
@@ -57,5 +61,59 @@ func TestTheReadyByteReachesTheParent(t *testing.T) {
 	case i := <-ready:
 		t.Errorf("a child that never said ready was reported ready: %d", i)
 	case <-time.After(200 * time.Millisecond):
+	}
+}
+
+func failingPipe(t *testing.T) {
+	t.Helper()
+	newPipe = func() (*os.File, *os.File, error) { return nil, nil, errors.New("no pipe for you") }
+	t.Cleanup(func() { newPipe = os.Pipe })
+}
+
+// A pipe that cannot be made is an error, not a child without one.
+func TestPassReadyReportsAPipeThatCannotBeMade(t *testing.T) {
+	failingPipe(t)
+	cmd := exec.Command("true")
+	if _, err := passReady(cmd); err == nil || !strings.Contains(err.Error(), "no pipe") {
+		t.Fatalf("got %v", err)
+	}
+	if len(cmd.ExtraFiles) != 0 {
+		t.Errorf("the child was given %d files anyway", len(cmd.ExtraFiles))
+	}
+}
+
+// The parent stops, with the reason, when it cannot make a child's ready pipe.
+func TestIsolatedParentStopsWhenThePipeCannotBeMade(t *testing.T) {
+	needProtocols(t, "webdav")
+	failingPipe(t)
+	cfg := &config{
+		Shares: []shareBlock{{Name: "t", Protocols: []string{"webdav"}}},
+		Serves: []serveBlock{{Protocol: "webdav", Addr: "127.0.0.1:0"}},
+	}
+	childExe = func() (string, error) { return "/nonexistent/never-run", nil }
+	t.Cleanup(func() { childExe = os.Executable })
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	err := runIsolated(ctx, cfg, os.Stdout, nil)
+	if err == nil || !strings.Contains(err.Error(), "no pipe") {
+		t.Fatalf("got %v", err)
+	}
+}
+
+// Whatever the variable holds, a child never writes to a descriptor that is not
+// one the parent passed: the standard three stay open and stay quiet.
+func TestSignalChildReadyLeavesTheStandardDescriptorsAlone(t *testing.T) {
+	for _, v := range []string{"", "abc", "0", "1", "2", "-1"} {
+		t.Setenv("FILESHARE_READY", v)
+		signalChildReady()
+		for fd := 0; fd < 3; fd++ {
+			var st syscall.Stat_t
+			if e := syscall.Fstat(fd, &st); e != nil {
+				t.Fatalf("FILESHARE_READY=%q closed descriptor %d: %v", v, fd, e)
+			}
+		}
+		if got := os.Getenv("FILESHARE_READY"); got != "" {
+			t.Errorf("the variable was left set to %q", got)
+		}
 	}
 }

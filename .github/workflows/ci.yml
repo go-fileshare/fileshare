@@ -115,7 +115,7 @@ jobs:
       # lane checks the module graph rather than trusting the review.
       - run: |
           if grep -q '^replace ' go.mod; then
-            echo "::error::go.mod has a replace directive; `go install ...@latest` would refuse this module"
+            echo "::error::go.mod has a replace directive; installing this module at a version would be refused"
             exit 1
           fi
           go build ./...
@@ -178,9 +178,9 @@ jobs:
           curl -fsSL -o /tmp/protoc.zip \
             "https://github.com/protocolbuffers/protobuf/releases/download/v${PROTOC_VERSION}/protoc-${PROTOC_VERSION}-linux-x86_64.zip"
           sudo unzip -q -o /tmp/protoc.zip -d /usr/local bin/protoc 'include/*'
-          go install google.golang.org/protobuf/cmd/protoc-gen-go@v1.36.12
-          go install google.golang.org/grpc/cmd/protoc-gen-go-grpc@v1.6.2
-          go install connectrpc.com/connect/v2/cmd/protoc-gen-connect-go@v2.0.0
+          go -C "${{ github.workspace }}/tools/protoc-gen-go" install google.golang.org/protobuf/cmd/protoc-gen-go
+          go -C "${{ github.workspace }}/tools/protoc-gen-go-grpc" install google.golang.org/grpc/cmd/protoc-gen-go-grpc
+          go -C "${{ github.workspace }}/tools/protoc-gen-connect-go" install connectrpc.com/connect/v2/cmd/protoc-gen-connect-go
           protoc -I proto --go_out=. --go_opt=module=github.com/go-fileshare/fileshare \
             --go-grpc_out=. --go-grpc_opt=module=github.com/go-fileshare/fileshare \
             proto/fileshare/admin/v1/admin.proto proto/fileshare/provision/v1/provision.proto
@@ -197,7 +197,7 @@ jobs:
             echo "$untracked"; exit 1; }
       # buf's STANDARD rules; see proto/buf.yaml for why its response naming
       # is the one kept over AIP-131's.
-      - run: cd proto && go run github.com/bufbuild/buf/cmd/buf@v1.73.0 lint
+      - run: cd proto && "$(go -C "${{ github.workspace }}/tools/buf" tool -n github.com/bufbuild/buf/cmd/buf)" lint
 
   # THE ORG STANDARD IS 100%, AND THIS PROGRAM DOES NOT MEET IT.
   #

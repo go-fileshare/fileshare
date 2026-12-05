@@ -1823,10 +1823,12 @@ per-source and per-network walls are the real bound on guessing**; the name's
 delay only slows. On WebDAV Basic, a name that is being guessed from anywhere
 makes the answer to a WRONG password wait (none for 10 failures in a minute,
 then 200 ms doubling to 30 s), and failing as a person cannot lock out a
-source that person has already logged in from: a known (address, name) pair is
-never refused by the waiter bounds below. A person logging in from a NEW
-address can still get `429` while the shared waiting capacity is saturated
-(that is the trade-off stated below). A source that has NEVER logged in as that name (this process remembers
+source that person has already logged in from through the name's delay or the
+waiter bounds below: a known (address, name) pair is never refused by those
+bounds (the per-address, per-pair and per-network walls above still apply to
+it). A person logging in from a NEW address can still get `429` while the
+waiting capacity is saturated (that is the trade-off stated below). A source
+that has NEVER logged in as that name (this process remembers
 up to 10000 such pairs) waits the same time whatever the password, and the
 password is looked at only AFTER the wait: whether the house is full decides
 nothing about the answer, so a guesser gains nothing by hanging up early, by
@@ -1842,7 +1844,7 @@ availability for confidentiality: a flood of waiters can make a stranger's
 right password get `429` too, but never tells it from a wrong one; the same
 holds for a known user logging in from a new address. Every successful login
 of a known source refreshes its stamp. A full table of known sources makes
-room for a newcomer by looking at a random sample of 8 entries and dropping
+room for a newcomer by looking at a sample of 8 entries and dropping
 the one seen longest ago, and only if that one has been silent for a day; so
 it is not always the oldest entry of the whole table that goes, and otherwise
 the newcomer is not kept.

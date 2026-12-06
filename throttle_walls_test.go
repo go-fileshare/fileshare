@@ -241,6 +241,10 @@ func TestWaiterBoundsRefuseWithoutLookingAtThePassword(t *testing.T) {
 		{"address", func(th *authThrottle) { th.wsrc["198.51.100.1"] = basicWaitersPerSource }},
 		{"pair", func(th *authThrottle) { th.wpair[pairKey("198.51.100.1", "alice")] = basicWaitersPerPair }},
 		{"range", func(th *authThrottle) { th.wnet[networkOf("198.51.100.1")] = basicWaitersPerNet }},
+		{"name", func(th *authThrottle) {
+			th.waiting.Store(basicDelayHolders)
+			th.looseBy["alice"] = basicWaitersLoosePerName
+		}},
 		{"global", func(th *authThrottle) { th.waiting.Store(basicDelayHolders); th.loose = basicWaitersLoose }},
 	}
 	for _, c := range cases {
@@ -254,6 +258,36 @@ func TestWaiterBoundsRefuseWithoutLookingAtThePassword(t *testing.T) {
 				t.Errorf("%s bound, %s password: a refused attempt left a trace", c.name, pw)
 			}
 		}
+	}
+}
+
+// The attempts without a place of one name never refuse another name's: with
+// "alice" at her bound, "bob" is still let in.
+func TestLooseBoundIsPerName(t *testing.T) {
+	th := newAuthThrottle(time.Now)
+	th.waiting.Store(basicDelayHolders)
+	var releases []func()
+	for i := 0; i < basicWaitersLoosePerName; i++ {
+		src := fmt.Sprintf("10.%d.%d.1", i/200, i%200)
+		release, ok := th.admit(src, "alice", "alice")
+		if !ok {
+			t.Fatalf("attempt %d of alice refused below her bound", i)
+		}
+		releases = append(releases, release)
+	}
+	if _, ok := th.admit("203.0.113.1", "alice", "alice"); ok {
+		t.Error("alice over her bound was admitted")
+	}
+	release, ok := th.admit("203.0.113.9", "bob", "bob")
+	if !ok {
+		t.Fatal("bob refused because of alice's attempts")
+	}
+	release()
+	for _, r := range releases {
+		r()
+	}
+	if th.loose != 0 || len(th.looseBy) != 0 {
+		t.Errorf("not given back: loose %d, %v", th.loose, th.looseBy)
 	}
 }
 

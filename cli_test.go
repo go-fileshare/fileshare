@@ -13,7 +13,9 @@ func execute(t *testing.T, args ...string) (string, error) {
 	cmd := newRootCmd()
 	cmd.SetOut(&out)
 	cmd.SetErr(&out)
-	cmd.SetArgs(args)
+	// Never nil: cobra reads os.Args[1:] when SetArgs is given nil, and under
+	// a test binary run directly those are its -test.* flags.
+	cmd.SetArgs(append([]string{}, args...))
 	err := cmd.Execute()
 	return out.String(), err
 }

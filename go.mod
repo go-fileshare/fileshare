@@ -16,7 +16,7 @@ require (
 	github.com/aws/aws-sdk-go-v2/service/sts v1.52.0
 	github.com/cloudsoda/go-smb2 v0.0.0-20261105190815-95be04a983b8
 	github.com/go-authn/directory v0.23.0
-	github.com/go-authn/krb5 v0.3.4
+	github.com/go-authn/krb5 v0.5.0
 	github.com/go-authn/krl v0.6.1
 	github.com/go-authn/oidc v0.7.0
 	github.com/go-authn/peercred v0.1.0
@@ -33,7 +33,7 @@ require (
 	github.com/go-filesystems/interface v0.6.0
 	github.com/go-filesystems/iso9660 v0.5.0
 	github.com/go-filesystems/lockedfs v0.2.0
-	github.com/go-filesystems/nfs v0.14.0
+	github.com/go-filesystems/nfs v0.19.0
 	github.com/go-filesystems/ntfs v0.5.0
 	github.com/go-filesystems/osfs v0.4.0
 	github.com/go-filesystems/remote v0.2.0
@@ -111,7 +111,7 @@ require (
 	github.com/go-encryptions/zfscrypt v0.0.0-20261102192741-5b96965ca160 // indirect
 	github.com/go-fde/apfs v0.3.0 // indirect
 	github.com/go-filesystems/hostcopy v0.1.0 // indirect
-	github.com/go-filesystems/inflight v0.6.0 // indirect
+	github.com/go-filesystems/inflight v0.7.0 // indirect
 	github.com/go-ldap/ldap/v3 v3.4.15 // indirect
 	github.com/go-logr/logr v1.4.4 // indirect
 	github.com/go-logr/stdr v1.2.2 // indirect

@@ -1655,6 +1655,11 @@ rpcbind, no port 111 and no NLM; a plain directory share uses no xattrs, ACLs,
 inotify, `mknod` or `O_DIRECT`; NFS file handles come from the path, not the
 inode, so a bind mount is fine.
 
+A handle a client holds survives a reload or an admin change that keeps the
+share. A share that is removed and created again, or pointed at another image,
+answers the old handles `NFS3ERR_STALE` (RFC 1813 §2.5): the client remounts
+instead of reaching whatever now sits at the same path.
+
 Client mount (no portmapper, no lock manager):
 
 ```sh

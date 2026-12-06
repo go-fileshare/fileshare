@@ -37,6 +37,13 @@ type share struct {
 	// through their worker, and fsys stays nil. See identity.go.
 	system bool
 
+	// nfsNonce names the filesystem value this share serves, for NFS's
+	// ExportIdentity: drawn when the share is opened, carried by adopt while
+	// the same driver keeps serving, so a share deleted and created again, or
+	// pointed at another image, refuses the old handles (STALE) instead of
+	// finding whatever sits at the same paths. See nfs_nonce.go.
+	nfsNonce []byte
+
 	// Filled in when the image is opened.
 	fsys filesystem.Filesystem
 	kind detect.Type
@@ -146,6 +153,8 @@ func (s *share) adopt(prev *share) {
 	s.capacity, s.concurrentPathOps = prev.capacity, prev.concurrentPathOps
 	s.openedReadOnly, s.forcedReadOnly, s.askedWrite = prev.openedReadOnly, prev.forcedReadOnly, prev.askedWrite
 	s.closers = prev.closers
+	// The same filesystem value keeps the identity its handles were minted under.
+	s.nfsNonce = prev.nfsNonce
 	s.hfsVol = prev.hfsVol
 	if s.openedReadOnly || s.forcedReadOnly {
 		s.readOnly = true

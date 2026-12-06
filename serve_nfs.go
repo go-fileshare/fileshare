@@ -35,16 +35,45 @@ import (
 // can hand it the same tokens a client would.
 func newNFSAcceptor(kt *keytab.Keytab) *krb5.Acceptor { return krb5.New(kt) }
 
+// newNFSHandleState draws the process's handle key and the generation table
+// behind it. Variables so a test can make either fail, or hand back no state.
+var (
+	newNFSHandleKey   = nfs.NewHandleKey
+	newNFSHandleState = drawNFSHandleState
+)
+
+func drawNFSHandleState() (*nfs.HandleState, error) {
+	key, err := newNFSHandleKey()
+	if err != nil {
+		return nil, err
+	}
+	return nfs.NewHandleState(key)
+}
+
+// nfsHandleState is the one HandleState of the process, drawn on first use
+// and shared by every generation's server, or the error that drawing it gave.
+func (s *server) nfsHandleState() (*nfs.HandleState, error) {
+	s.nfsHandlesOnce.Do(func() { s.nfsHandles, s.nfsHandlesErr = newNFSHandleState() })
+	// The field is `any` so server.go builds with -tags nonfs; only this
+	// function stores into it.
+	hs, _ := s.nfsHandles.(*nfs.HandleState)
+	return hs, s.nfsHandlesErr
+}
+
 func serveNFS(s *server, p *protocol, ln net.Listener) error {
 	srv, err := nfs.New()
 	if err != nil {
 		return err
 	}
-	s.nfsKeyOnce.Do(func() { s.nfsKey, s.nfsKeyErr = nfs.NewHandleKey() })
-	if s.nfsKeyErr != nil {
-		return s.nfsKeyErr
+	// Closed when Serve returns: the generation is stopped before the next
+	// one serves, and a Server left open would keep its exports published in
+	// the shared state.
+	defer srv.Close()
+	hs, err := s.nfsHandleState()
+	if err != nil {
+		return err
 	}
-	if err := srv.SetHandleKey(s.nfsKey); err != nil {
+	if err := srv.SetHandleState(hs); err != nil {
 		return err
 	}
 	k := s.cfg.Kerberos
@@ -95,6 +124,9 @@ func serveNFS(s *server, p *protocol, ln net.Listener) error {
 	for _, sh := range served {
 		opts := exportOptions(sh)
 		opts = append(opts,
+			// Which filesystem value this is, so a removed, re-pointed or
+			// re-created share answers its old handles STALE.
+			nfs.ExportIdentity(sh.nfsNonce),
 			// The size is known because the image was opened to find it, and
 			// `df` on a mount that reports zero free bytes makes a client
 			// refuse writes it could have done.
@@ -127,6 +159,9 @@ func serveNFS(s *server, p *protocol, ln net.Listener) error {
 			return err
 		}
 	}
+	// A share removed since the last generation: release its history and the
+	// reference to its filesystem. Its handles are STALE from here on.
+	hs.Prune(srv)
 	if len(served) == 0 {
 		// Only a server whose shares come from the admin API gets here
 		// (config.go refuses a serve block that would carry nothing

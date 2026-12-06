@@ -145,13 +145,15 @@ type server struct {
 	nfsOnce   sync.Once
 	nfsState  any // the Kerberos acceptor, where there is NFS
 	nfsErr    error
-	// nfsKey authenticates NFS file handles. Drawn once per process and
-	// given to every generation's server, so a handle a client holds
+	// nfsHandles is the *nfs.HandleState: the key that authenticates NFS file
+	// handles AND the generation table behind them. Drawn once per process
+	// and given to every generation's server, so a handle a client holds
 	// survives an admin change or a reload -- without it, each change left
-	// every mounted client with BADHANDLE on everything it had open.
-	nfsKeyOnce sync.Once
-	nfsKey     []byte
-	nfsKeyErr  error
+	// every mounted client with BADHANDLE on everything it had open. A share
+	// that was removed or re-pointed is answered STALE (RFC 1813 §2.5).
+	nfsHandlesOnce sync.Once
+	nfsHandles     any
+	nfsHandlesErr  error
 	// nfsCRL is the client CA's CRL, when NFS takes identities from
 	// certificates; see nfs_identity.go.
 	nfsCRL *revocationList
@@ -421,6 +423,7 @@ func (s *server) openSharesExpanding(blocks []shareBlock, previous []*share,
 			protocols:    b.Protocols,
 			system:       b.Identity == identitySystem,
 			opened:       imageKeyOf(b),
+			nfsNonce:     newNFSNonce(),
 			block:        b,
 			allowNamed:   len(allowNames) > 0,
 			writersNamed: len(writerNames) > 0,

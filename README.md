@@ -1822,8 +1822,13 @@ behind the same address, and for no other address). Failures from one /24
 per-source and per-network walls are the real bound on guessing**; the name's
 delay only slows. On WebDAV Basic, a name that is being guessed from anywhere
 makes the answer to a WRONG password wait (none for 10 failures in a minute,
-then 200 ms doubling to 30 s), and nobody can lock a person out by failing as
-them. A source that has NEVER logged in as that name (this process remembers
+then 200 ms doubling to 30 s), and failing as a person cannot lock out a
+source that person has already logged in from through the name's delay or the
+waiter bounds below: a known (address, name) pair is never refused by those
+bounds (the per-address, per-pair and per-network walls above still apply to
+it). A person logging in from a NEW address can still get `429` while the
+waiting capacity is saturated (that is the trade-off stated below). A source
+that has NEVER logged in as that name (this process remembers
 up to 10000 such pairs) waits the same time whatever the password, and the
 password is looked at only AFTER the wait: whether the house is full decides
 nothing about the answer, so a guesser gains nothing by hanging up early, by
@@ -1836,10 +1841,13 @@ bounded BEFORE the password is looked at: 8 per source address, 4 per
 (address, name) pair, 32 per /24 or /48 and 256 without a place in all; a
 request over one is refused with `429` whatever its password. This trades
 availability for confidentiality: a flood of waiters can make a stranger's
-right password get `429` too, but never tells it from a wrong one. Every
-successful login of a known source refreshes its stamp, and a full table of
-known sources makes room only by dropping the one least recently seen, and
-only if it has been silent for a day; otherwise it does not keep the newcomer.
+right password get `429` too, but never tells it from a wrong one; the same
+holds for a known user logging in from a new address. Every successful login
+of a known source refreshes its stamp. A full table of known sources makes
+room for a newcomer by looking at a sample of 8 entries and dropping
+the one seen longest ago, and only if that one has been silent for a day; so
+it is not always the oldest entry of the whole table that goes, and otherwise
+the newcomer is not kept.
 The padding of a failed login
 ends with the request and is capped at 5 s. S3 signature checks have no name
 wait, only the walls above. A table that fills makes room for a new source by

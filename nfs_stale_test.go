@@ -8,6 +8,9 @@ import (
 	"bytes"
 	"fmt"
 	"testing"
+	"time"
+
+	"github.com/go-filesystems/nfs"
 )
 
 // RFC 1813 §2.5: a handle that no longer names a valid object is answered
@@ -215,17 +218,53 @@ func TestTwoSharesNeverAliasHandles(t *testing.T) {
 	}
 }
 
+// A removed share is released from the process's HandleState: the next
+// generation prunes it, so the state does not keep every filesystem it ever
+// served (and a closed driver) for the life of the process.
+func TestARemovedShareIsPrunedFromTheHandleState(t *testing.T) {
+	dropped := make(chan int, 16)
+	prev := pruneNFSHandles
+	pruneNFSHandles = func(hs *nfs.HandleState, s *nfs.Server) int {
+		n := prev(hs, s)
+		dropped <- n
+		return n
+	}
+	t.Cleanup(func() { pruneNFSHandles = prev })
+
+	srv, addr, _ := staleServer(t)
+	nfsFileHandle(t, addr, "/d", "x.txt", "AAAA")
+	if _, err := srv.swap(openAs(t, srv, shareNamed(t, srv, "e").block)); err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.After(10 * time.Second)
+	for {
+		select {
+		case n := <-dropped:
+			if n == 1 {
+				return
+			}
+			if n > 1 {
+				t.Fatalf("one share removed, %d exports pruned", n)
+			}
+		case <-deadline:
+			t.Fatal("no generation pruned the removed share")
+		}
+	}
+}
+
 // A share carried over by a reload keeps its identity: the nonce travels with
 // the driver (adopt), and a re-created one draws another.
 func TestAnAdoptedShareKeepsItsExportIdentity(t *testing.T) {
-	srv, _, _ := staleServer(t)
+	srv, _, imgs := staleServer(t)
 	cur := shareNamed(t, srv, "d")
 	same := openAs(t, srv, cur.block)
 	if !bytes.Equal(same[0].nfsNonce, cur.nfsNonce) {
 		t.Errorf("an adopted share changed identity: %x -> %x", cur.nfsNonce, same[0].nfsNonce)
 	}
+	// Re-pointed at an image no share serves, so it is opened afresh rather
+	// than adopted from another share -- and closing it closes nothing live.
 	moved := cur.block
-	moved.Image = shareNamed(t, srv, "e").block.Image
+	moved.Image = imgs["b"]
 	other := openAs(t, srv, moved)
 	t.Cleanup(func() { other[0].close() })
 	if other[0].fsys == cur.fsys || bytes.Equal(other[0].nfsNonce, cur.nfsNonce) {

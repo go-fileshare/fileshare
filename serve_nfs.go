@@ -40,6 +40,9 @@ func newNFSAcceptor(kt *keytab.Keytab) *krb5.Acceptor { return krb5.New(kt) }
 var (
 	newNFSHandleKey   = nfs.NewHandleKey
 	newNFSHandleState = drawNFSHandleState
+	// pruneNFSHandles releases removed shares from the state; a variable so a
+	// test can see that it ran and what it dropped.
+	pruneNFSHandles = func(hs *nfs.HandleState, srv *nfs.Server) int { return hs.Prune(srv) }
 )
 
 func drawNFSHandleState() (*nfs.HandleState, error) {
@@ -65,9 +68,9 @@ func serveNFS(s *server, p *protocol, ln net.Listener) error {
 	if err != nil {
 		return err
 	}
-	// Closed when Serve returns: the generation is stopped before the next
-	// one serves, and a Server left open would keep its exports published in
-	// the shared state.
+	// Closed when Serve returns, so the generation is stopped before the next
+	// one serves (HandleState asks for that). Closing does not release its
+	// exports from the shared state: the next generation's Prune does.
 	defer srv.Close()
 	hs, err := s.nfsHandleState()
 	if err != nil {
@@ -161,7 +164,7 @@ func serveNFS(s *server, p *protocol, ln net.Listener) error {
 	}
 	// A share removed since the last generation: release its history and the
 	// reference to its filesystem. Its handles are STALE from here on.
-	hs.Prune(srv)
+	pruneNFSHandles(hs, srv)
 	if len(served) == 0 {
 		// Only a server whose shares come from the admin API gets here
 		// (config.go refuses a serve block that would carry nothing

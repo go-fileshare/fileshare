@@ -1857,8 +1857,9 @@ cannot hide the next one. Behind a proxy every client is one address: name the
 proxies with `trusted_proxies = ["10.0.0.0/24"]` on the `webdav` or `s3` serve
 block, and only a request arriving from one is believed about its client (by
 the right-most `X-Forwarded-For` hop that is not itself a trusted proxy). Every
-failed login is padded up to the slowest refusal this server has seen (20 ms
-before it has seen any), but never to more than 5 s: a source that refuses
+failed login is padded up to the larger of 20 ms and the highest AVERAGE
+refusal time of any one source (a moving average per source, each new refusal
+weighing one eighth), but never to more than 5 s: a source whose average is
 slower than that is not hidden past 5 s. The padding ends with the request.
 Within that cap timing tells neither a name that exists from one that does not,
 nor which source holds it. SMB's NTLM check is

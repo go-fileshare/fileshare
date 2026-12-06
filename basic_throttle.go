@@ -63,12 +63,15 @@ const (
 	basicDelayHolders = 4096
 	basicDelayPerName = 64
 	// The attempts waiting at once, with or without a place, from one address,
-	// one (address, name) pair and one range; and in all those waiting without a
-	// place. Over one of them an attempt is refused with no password check.
-	basicWaitersPerSource = 8
-	basicWaitersPerPair   = 4
-	basicWaitersPerNet    = 32
-	basicWaitersLoose     = 256
+	// one (address, name) pair and one range; those waiting without a place, per
+	// name and in all. Over one of them an attempt is refused with no password
+	// check. The per-name bound keeps the failures of one name from refusing the
+	// attempts of another; the bound in all is only a ceiling on memory.
+	basicWaitersPerSource    = 8
+	basicWaitersPerPair      = 4
+	basicWaitersPerNet       = 32
+	basicWaitersLoosePerName = 256
+	basicWaitersLoose        = 4096
 )
 
 // failTable counts failures per key in a sliding minute (two generations).
@@ -150,6 +153,7 @@ type authThrottle struct {
 	// range; loose those waiting without a place. All under pmu.
 	wsrc, wpair, wnet map[string]int
 	loose             int
+	looseBy           map[string]int // per name
 	// seen holds the (source, name) pairs that have logged in successfully, and
 	// when they last did.
 	seen map[string]time.Time
@@ -171,6 +175,7 @@ func newAuthThrottle(now func() time.Time) *authThrottle {
 		wsrc:    map[string]int{},
 		wpair:   map[string]int{},
 		wnet:    map[string]int{},
+		looseBy: map[string]int{},
 		seen:    map[string]time.Time{},
 		now:     now,
 	}
@@ -257,10 +262,13 @@ func (t *authThrottle) admit(src, name, key string) (release func(), ok bool) {
 	}
 	placed := t.holdLocked(key)
 	if !placed {
-		if t.loose >= basicWaitersLoose {
+		// Only THIS name's attempts without a place count against it: another
+		// name's failures never refuse it (the ceiling in all is far above).
+		if t.looseBy[key] >= basicWaitersLoosePerName || t.loose >= basicWaitersLoose {
 			return func() {}, false
 		}
 		t.loose++
+		t.looseBy[key]++
 	}
 	t.wsrc[src]++
 	t.wpair[pk]++
@@ -272,6 +280,7 @@ func (t *authThrottle) admit(src, name, key string) (release func(), ok bool) {
 			t.releaseLocked(key)
 		} else {
 			t.loose--
+			dec(t.looseBy, key)
 		}
 		dec(t.wsrc, src)
 		dec(t.wpair, pk)

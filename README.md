@@ -1828,8 +1828,8 @@ waiter bounds below: a known (address, name) pair is never refused by those
 bounds (the per-address, per-pair and per-network walls above still apply to
 it). A person logging in from a NEW address can still get `429` while the
 waiting capacity is saturated (that is the trade-off stated below). A source
-that has NEVER logged in as that name (this process remembers
-up to 10000 such pairs) waits the same time whatever the password, and the
+that has NEVER logged in as that name (this process remembers up to 10000
+such pairs) waits the same time whatever the password, and the
 password is looked at only AFTER the wait: whether the house is full decides
 nothing about the answer, so a guesser gains nothing by hanging up early, by
 reading the speed of an answer or by filling the places (4096 waiting at once,
@@ -1838,8 +1838,9 @@ source that has logged in as that name before is answered at once when right,
 and a wrong password from it waits when a place is free. That wait is bounded
 (at most 30 s) and a request that hangs up stops waiting. The waiters are
 bounded BEFORE the password is looked at: 8 per source address, 4 per
-(address, name) pair, 32 per /24 or /48 and 256 without a place in all; a
-request over one is refused with `429` whatever its password. This trades
+(address, name) pair, 32 per /24 or /48, 256 without a place per name and 4096 without a place in
+all (a ceiling on memory: below it one name's failures never refuse another
+name); a request over one is refused with `429` whatever its password. This trades
 availability for confidentiality: a flood of waiters can make a stranger's
 right password get `429` too, but never tells it from a wrong one; the same
 holds for a known user logging in from a new address. Every successful login
@@ -1856,9 +1857,12 @@ cannot hide the next one. Behind a proxy every client is one address: name the
 proxies with `trusted_proxies = ["10.0.0.0/24"]` on the `webdav` or `s3` serve
 block, and only a request arriving from one is believed about its client (by
 the right-most `X-Forwarded-For` hop that is not itself a trusted proxy). Every
-failed login takes at least as long as the slowest refusal this server has seen
-(20 ms before it has seen any), so timing tells neither a name that exists from
-one that does not, nor which source holds it. SMB's NTLM check is
+failed login is padded up to the larger of 20 ms and the highest AVERAGE
+refusal time of any one source (a moving average per source, each new refusal
+weighing one eighth), but never to more than 5 s: a source whose average is
+slower than that is not hidden past 5 s. The padding ends with the request.
+Within that cap timing tells neither a name that exists from one that does not,
+nor which source holds it. SMB's NTLM check is
 done inside the SMB library and is **not** throttled here: do not expose it to
 networks you do not trust, or turn it off with `ntlm = false` and a `kerberos`
 block.

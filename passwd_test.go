@@ -152,7 +152,8 @@ func executeStdin(t *testing.T, stdin string, args ...string) (string, error) {
 	cmd.SetOut(&out)
 	cmd.SetErr(&out)
 	cmd.SetIn(strings.NewReader(stdin))
-	cmd.SetArgs(args)
+	// Never nil, as in execute: cobra would read os.Args[1:] instead.
+	cmd.SetArgs(append([]string{}, args...))
 	err := cmd.Execute()
 	return out.String(), err
 }

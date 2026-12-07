@@ -7,6 +7,7 @@ package main
 import (
 	"bytes"
 	"crypto/x509"
+	"fmt"
 	"net"
 	"time"
 
@@ -34,6 +35,19 @@ import (
 // newNFSAcceptor is the RPCSEC_GSS acceptor serveNFS installs, named so a test
 // can hand it the same tokens a client would.
 func newNFSAcceptor(kt *keytab.Keytab) *krb5.Acceptor { return krb5.New(kt) }
+
+// nfsExportIdentity is the export identity of a share, refused unless it is
+// one newNFSNonce drew. A share built anywhere else would carry nil, and
+// every such export would then have the SAME identity: a share removed and
+// created again, or pointed at another image, would accept the old handles
+// instead of answering them STALE.
+func nfsExportIdentity(sh *share) (nfs.ExportOption, error) {
+	if len(sh.nfsNonce) != nfsNonceLen {
+		return nil, fmt.Errorf("share %q: its NFS export identity is %d bytes, not %d: "+
+			"it was not drawn when the share was opened", sh.name, len(sh.nfsNonce), nfsNonceLen)
+	}
+	return nfs.ExportIdentity(sh.nfsNonce), nil
+}
 
 // newNFSHandleState draws the process's handle key and the generation table
 // behind it. Variables so a test can make either fail, or hand back no state.
@@ -125,11 +139,15 @@ func serveNFS(s *server, p *protocol, ln net.Listener) error {
 
 	served, _ := p.exports(s.cfg, s.currentShares())
 	for _, sh := range served {
+		ident, err := nfsExportIdentity(sh)
+		if err != nil {
+			return err
+		}
 		opts := exportOptions(sh)
 		opts = append(opts,
 			// Which filesystem value this is, so a removed, re-pointed or
 			// re-created share answers its old handles STALE.
-			nfs.ExportIdentity(sh.nfsNonce),
+			ident,
 			// The size is known because the image was opened to find it, and
 			// `df` on a mount that reports zero free bytes makes a client
 			// refuse writes it could have done.

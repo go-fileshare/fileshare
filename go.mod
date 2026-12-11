@@ -33,7 +33,7 @@ require (
 	github.com/go-filesystems/interface v0.6.0
 	github.com/go-filesystems/iso9660 v0.5.0
 	github.com/go-filesystems/lockedfs v0.2.0
-	github.com/go-filesystems/nfs v0.19.0
+	github.com/go-filesystems/nfs v0.19.3
 	github.com/go-filesystems/ntfs v0.5.0
 	github.com/go-filesystems/osfs v0.4.0
 	github.com/go-filesystems/remote v0.2.0

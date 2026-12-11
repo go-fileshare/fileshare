@@ -129,8 +129,8 @@ github.com/go-filesystems/kerneljudge v0.4.0 h1:XQE80TkRErFQv2xu+A8oXeQNeTd63TLg
 github.com/go-filesystems/kerneljudge v0.4.0/go.mod h1:SK6ri2WMRBATCd+RUhsOn+gLCy+F41a1VGebjQECZgs=
 github.com/go-filesystems/lockedfs v0.2.0 h1:jBe6uciIdY2tnU4/HhGi4tWr24/KdnEQ+Z7ngG48xAY=
 github.com/go-filesystems/lockedfs v0.2.0/go.mod h1:KiQy1BADSZ9aoWESdLTHTEm2W1GdTlU9yvYpjOeMfzY=
-github.com/go-filesystems/nfs v0.19.0 h1:ESHUb7EnZm2p2r1wxTxmAepIJciXvC+rPcDl8dWz9fo=
-github.com/go-filesystems/nfs v0.19.0/go.mod h1:UAD9ND1W1kJnO7wHT2HL4KPqwJQINzHZgFUdLkXCySc=
+github.com/go-filesystems/nfs v0.19.3 h1:Im9hSgNf5KEcMFX+pMaJcKLm58eKKujI6CjoAFABtwA=
+github.com/go-filesystems/nfs v0.19.3/go.mod h1:UAD9ND1W1kJnO7wHT2HL4KPqwJQINzHZgFUdLkXCySc=
 github.com/go-filesystems/ntfs v0.5.0 h1:KlH3iJ97X3Gf9mfiMxhQa1mLa0HMe92Aobv5dURig6s=
 github.com/go-filesystems/ntfs v0.5.0/go.mod h1:0F7kbDgKShxCL/AiB1LzcXhNNGPISCgBgdBBN4/B5j0=
 github.com/go-filesystems/osfs v0.4.0 h1:w6K/TWMXBzamaFzBUz4d8P7O5VKvQrztqu3fNPrt3XY=

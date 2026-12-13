@@ -7,6 +7,7 @@ package launch
 import (
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"net"
 	"os"
@@ -137,6 +138,120 @@ func TestAWorkerServesTheShare(t *testing.T) {
 	}
 	if logs := w.log(); len(logs) != 1 || !strings.Contains(logs[0], "uid 1001") {
 		t.Fatalf("logs %q", logs)
+	}
+}
+
+// Many workers in a row, each one used: a descriptor the launcher closed
+// while it was in flight arrived dead on macOS in about 2 % of single runs
+// (#178), so one worker per test let that pass in most CI runs.
+func TestManyWorkersEachArriveAlive(t *testing.T) {
+	w := newWorld(t)
+	const n = 500
+	for i := range n {
+		fsys, err := w.front.Worker("alice", "photos")
+		if err != nil {
+			t.Fatalf("worker %d: %v", i, err)
+		}
+		b, err := fsys.ReadFile("hello.txt")
+		_ = fsys.Close()
+		if err != nil || string(b) != "hello" {
+			t.Fatalf("worker %d: %q %v", i, b, err)
+		}
+	}
+	if got := w.spawned.Load(); got != n {
+		t.Fatalf("%d workers started, not %d", got, n)
+	}
+}
+
+// The launcher waits for the front's acknowledgement before it closes its
+// copy of the descriptor, and anything else in its place ends the
+// connection.
+func TestLauncherEndsOnABadAcknowledgement(t *testing.T) {
+	for name, c := range map[string]struct {
+		answer func(c *net.UnixConn) error
+		want   error
+	}{
+		"wrong byte": {func(c *net.UnixConn) error { _, err := c.Write([]byte{0}); return err }, errMalformed},
+		"with a descriptor": {func(c *net.UnixConn) error {
+			f, _ := os.Open(os.DevNull)
+			defer f.Close()
+			_, _, err := c.WriteMsgUnix([]byte{ack}, syscall.UnixRights(int(f.Fd())), nil)
+			return err
+		}, errMalformed},
+		"hangs up": {func(c *net.UnixConn) error { return nil }, io.ErrUnexpectedEOF},
+	} {
+		t.Run(name, func(t *testing.T) {
+			var spawned atomic.Int64
+			dir := t.TempDir()
+			l := &Launcher{
+				Resolve: func(person string) (account.Account, error) {
+					return account.Account{Name: person, UID: 1001, GID: 1001}, nil
+				},
+				Share: func(name string) (Share, bool) { return Share{Name: name, Directory: dir}, true },
+				Spawn: inProcess(t, &spawned),
+			}
+			front, launcher := unixPair(t)
+			defer front.Close()
+			done := make(chan error, 1)
+			go func() { done <- l.Serve(launcher) }()
+			if err := writeMsg(front, appendStr(appendStr(nil, "alice"), "photos"), nil); err != nil {
+				t.Fatal(err)
+			}
+			msg, fds, err := readMsg(front, maxReply)
+			closeAll(fds)
+			if err != nil || len(fds) != 1 {
+				t.Fatalf("reply %q, %d descriptors, %v", msg, len(fds), err)
+			}
+			if err := c.answer(front); err != nil {
+				t.Fatal(err)
+			}
+			// Hanging up after the answer: a launcher that took it goes
+			// back to reading requests and ends with nil at this EOF.
+			_ = front.Close()
+			if err := <-done; !errors.Is(err, c.want) {
+				t.Fatalf("the launcher ended with %v, not %v", err, c.want)
+			}
+		})
+	}
+}
+
+// A front that cannot send its acknowledgement does not use the worker: the
+// launcher never learnt it was received.
+func TestClientFailsWhenItCannotAcknowledge(t *testing.T) {
+	var spawned atomic.Int64
+	worker, err := inProcess(t, &spawned)(account.Account{}, Share{Directory: t.TempDir()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer worker.Close() // kept open until the end: the reply's descriptor must arrive alive
+	front, launcher := unixPair(t)
+	defer front.Close()
+	defer launcher.Close()
+	served := make(chan error, 1)
+	go func() {
+		// A launcher that reads the request, then shuts the front's
+		// writing half before it replies: the request went through, the
+		// acknowledgement cannot.
+		_, fds, err := readMsg(launcher, maxRequest)
+		closeAll(fds)
+		if err == nil {
+			err = front.CloseWrite()
+		}
+		if err == nil {
+			err = writeMsg(launcher, reply(nil), worker)
+		}
+		served <- err
+	}()
+	fsys, err := NewClient(front).Worker("alice", "photos")
+	if serr := <-served; serr != nil {
+		t.Fatal(serr)
+	}
+	if err == nil {
+		_ = fsys.Close()
+		t.Fatal("the worker was used without an acknowledgement")
+	}
+	if !strings.Contains(err.Error(), "acknowledging") {
+		t.Fatalf("%v", err)
 	}
 }
 

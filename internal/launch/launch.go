@@ -82,11 +82,40 @@ func (l *Launcher) Serve(conn *net.UnixConn) error {
 			continue
 		}
 		err = writeMsg(conn, reply(nil), f)
+		if err == nil {
+			// ⛔ Not closed before the front says it holds the descriptor:
+			// on macOS, a socket whose sender drops its last copy while
+			// it is in flight can arrive dead -- both ends read EOF
+			// (21 runs in 1000 measured, 0 with the close deferred; #178).
+			err = readAck(conn)
+		}
 		f.Close() // the front has its own copy now; the launcher keeps none
 		if err != nil {
 			return err
 		}
 	}
+}
+
+// ack is the byte a front sends once it holds the descriptor of a "started"
+// reply. Nothing else is accepted in its place.
+const ack = 0x06
+
+// readAck reads the front's acknowledgement: exactly one byte, ack, and no
+// descriptor.
+func readAck(conn *net.UnixConn) error {
+	var b [1]byte
+	fds, err := readFull(conn, b[:], nil)
+	closeAll(fds)
+	if err != nil {
+		if errors.Is(err, io.EOF) {
+			err = io.ErrUnexpectedEOF
+		}
+		return fmt.Errorf("launch: waiting for the front's acknowledgement: %w", err)
+	}
+	if len(fds) != 0 || b[0] != ack {
+		return fmt.Errorf("%w: an acknowledgement of %#x with %d descriptors", errMalformed, b[0], len(fds))
+	}
+	return nil
 }
 
 func (l *Launcher) logf(format string, args ...any) {
@@ -149,6 +178,11 @@ func (c *Client) Worker(person, share string) (*remote.FS, error) {
 		}
 		return nil, refused
 	}
+	// The descriptor is ours now: the launcher may close its copy.
+	if _, err := c.conn.Write([]byte{ack}); err != nil {
+		closeAll(fds)
+		return nil, fmt.Errorf("launch: acknowledging the worker: %w", err)
+	}
 	if len(fds) != 1 {
 		closeAll(fds)
 		return nil, fmt.Errorf("%w: a worker came with %d descriptors, not one", errMalformed, len(fds))
@@ -170,7 +204,9 @@ func closeAll(fds []int) {
 
 // The messages: u32 length, then the payload. A request is two strings
 // (u32 length + bytes): the person and the share. A reply is a status byte
-// (0 started, 1 refused) and a string: why it was refused.
+// (0 started, 1 refused) and a string: why it was refused. A "started" reply
+// carries the worker's descriptor, and the front answers it with one byte,
+// ack, outside any message: the launcher keeps its copy until then.
 
 func appendStr(b []byte, s string) []byte {
 	b = binary.BigEndian.AppendUint32(b, uint32(len(s)))

@@ -5,6 +5,7 @@
 package launch
 
 import (
+	"cmp"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -329,16 +330,13 @@ func readMsg(c *net.UnixConn, limit int) (payload []byte, fds []int, err error) 
 		return nil, fds, fmt.Errorf("%w: %d bytes", errMalformed, n)
 	}
 	payload = make([]byte, n)
-	if fds, err = readFull(c, payload, fds); err != nil {
-		if errors.Is(err, io.EOF) {
-			err = io.ErrUnexpectedEOF
-		}
-		if !errors.Is(err, errLost) {
-			return nil, fds, err
-		}
-		lost = err
+	fds, err = readFull(c, payload, fds)
+	if errors.Is(err, io.EOF) {
+		err = io.ErrUnexpectedEOF
 	}
-	return payload, fds, lost
+	// A failure to read wins over a loss of descriptors; a caller reads the
+	// payload only with no error or with errLost.
+	return payload, fds, cmp.Or(err, lost)
 }
 
 // readFull fills b, collecting the descriptors that arrive meanwhile. If some

@@ -365,6 +365,61 @@ func TestLauncherEndsOnBadRequests(t *testing.T) {
 	}
 }
 
+// A reply that could not be read is reported as such, not as a reply that
+// failed to decode: half a header must not become a length, half a payload
+// must not reach the decoder.
+func TestClientReportsAReplyItCouldNotRead(t *testing.T) {
+	for name, c := range map[string]struct {
+		send []byte
+		want error
+	}{
+		"half a header":  {[]byte{0xff}, io.EOF},
+		"half a payload": {[]byte{0, 0, 0, 9, 0}, io.ErrUnexpectedEOF},
+	} {
+		t.Run(name, func(t *testing.T) {
+			front, launcher := unixPair(t)
+			defer front.Close()
+			go func() {
+				defer launcher.Close()
+				if _, _, err := readMsg(launcher, maxRequest); err == nil {
+					_, _ = launcher.Write(c.send)
+				}
+			}()
+			_, err := NewClient(front).Worker("alice", "photos")
+			if errors.Is(err, errMalformed) || !(errors.Is(err, c.want) || errors.Is(err, io.ErrUnexpectedEOF)) {
+				t.Fatalf("got %v, want %v", err, c.want)
+			}
+		})
+	}
+}
+
+// A front that cannot tell the launcher it refuses a worker says so: the
+// launcher is left waiting for an answer that never comes.
+func TestClientFailsWhenItCannotRefuse(t *testing.T) {
+	front, launcher := unixPair(t)
+	defer front.Close()
+	defer launcher.Close()
+	served := make(chan error, 1)
+	go func() {
+		_, fds, err := readMsg(launcher, maxRequest)
+		closeAll(fds)
+		if err == nil {
+			err = front.CloseWrite()
+		}
+		if err == nil {
+			err = writeMsg(launcher, reply(nil), nil) // "started", no descriptor
+		}
+		served <- err
+	}()
+	_, err := NewClient(front).Worker("alice", "photos")
+	if serr := <-served; serr != nil {
+		t.Fatal(serr)
+	}
+	if err == nil || !strings.Contains(err.Error(), "refusing the worker") {
+		t.Fatalf("%v", err)
+	}
+}
+
 // Replies a front must not believe: no descriptor with a "started", two of
 // them, a reply that does not decode, a launcher that hangs up.
 func TestClientRefusesBadReplies(t *testing.T) {

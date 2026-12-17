@@ -92,7 +92,9 @@ itself, passing them down with `ExtraFiles`.
   the front still decides *who* has authenticated, and the launcher cannot
   check that for it.
 - **The worker's socket is handed to the front** over the socketpair, with
-  `SCM_RIGHTS`. The launcher keeps no open file of the worker's.
+  `SCM_RIGHTS`. The launcher keeps no open file of the worker's once the
+  front has acknowledged it holds the socket: closing it while it was still
+  in flight made macOS deliver a dead socket about once in fifty (#178).
 - **If the front exits, the launcher exits with it**, with the front's
   status, and a service manager restarts the pair. The workers exit too:
   their sockets were the front's. If the launcher dies, the front gets no

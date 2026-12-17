@@ -82,27 +82,36 @@ func (l *Launcher) Serve(conn *net.UnixConn) error {
 			continue
 		}
 		err = writeMsg(conn, reply(nil), f)
+		taken := false
 		if err == nil {
 			// ⛔ Not closed before the front says it holds the descriptor:
 			// on macOS, a socket whose sender drops its last copy while
 			// it is in flight can arrive dead -- both ends read EOF
 			// (21 runs in 1000 measured, 0 with the close deferred; #178).
-			err = readAck(conn)
+			taken, err = readAck(conn)
 		}
-		f.Close() // the front has its own copy now; the launcher keeps none
+		f.Close() // the front has its own copy now, or never will; the launcher keeps none
 		if err != nil {
 			return err
+		}
+		if !taken {
+			l.logf("worker for %s on %s: the front could not take it (its descriptor table full?)", person, share)
 		}
 	}
 }
 
 // ack is the byte a front sends once it holds the descriptor of a "started"
-// reply. Nothing else is accepted in its place.
-const ack = 0x06
+// reply; nack, the byte it sends when the descriptor did not reach it (its
+// table was full: the kernel drops the descriptor and delivers the bytes).
+// Nothing else is accepted in their place.
+const (
+	ack  = 0x06
+	nack = 0x15
+)
 
-// readAck reads the front's acknowledgement: exactly one byte, ack, and no
-// descriptor.
-func readAck(conn *net.UnixConn) error {
+// readAck reads the front's answer to a "started" reply: exactly one byte,
+// ack or nack, and no descriptor. It says whether the front took the worker.
+func readAck(conn *net.UnixConn) (taken bool, err error) {
 	var b [1]byte
 	fds, err := readFull(conn, b[:], nil)
 	closeAll(fds)
@@ -110,12 +119,12 @@ func readAck(conn *net.UnixConn) error {
 		if errors.Is(err, io.EOF) {
 			err = io.ErrUnexpectedEOF
 		}
-		return fmt.Errorf("launch: waiting for the front's acknowledgement: %w", err)
+		return false, fmt.Errorf("launch: waiting for the front's acknowledgement: %w", err)
 	}
-	if len(fds) != 0 || b[0] != ack {
-		return fmt.Errorf("%w: an acknowledgement of %#x with %d descriptors", errMalformed, b[0], len(fds))
+	if len(fds) != 0 || (b[0] != ack && b[0] != nack) {
+		return false, fmt.Errorf("%w: an acknowledgement of %#x with %d descriptors", errMalformed, b[0], len(fds))
 	}
-	return nil
+	return b[0] == ack, nil
 }
 
 func (l *Launcher) logf(format string, args ...any) {
@@ -166,8 +175,11 @@ func (c *Client) Worker(person, share string) (*remote.FS, error) {
 	if err := writeMsg(c.conn, req, nil); err != nil {
 		return nil, fmt.Errorf("launch: %w", err)
 	}
+	// A reply whose descriptors were lost is still read whole: the launcher
+	// waits for an answer to it, and the next reply starts after it.
 	msg, fds, err := readMsg(c.conn, maxReply)
-	if err != nil {
+	lost := errors.Is(err, errLost)
+	if err != nil && !lost {
 		closeAll(fds)
 		return nil, fmt.Errorf("launch: %w", err)
 	}
@@ -178,14 +190,23 @@ func (c *Client) Worker(person, share string) (*remote.FS, error) {
 		}
 		return nil, refused
 	}
+	if lost || len(fds) != 1 {
+		closeAll(fds)
+		if lost {
+			err = errLost
+		} else {
+			err = fmt.Errorf("%w: a worker came with %d descriptors, not one", errMalformed, len(fds))
+		}
+		// Not ours: the launcher drops its copy and goes on.
+		if _, werr := c.conn.Write([]byte{nack}); werr != nil {
+			return nil, fmt.Errorf("launch: %w; refusing the worker: %w", err, werr)
+		}
+		return nil, fmt.Errorf("launch: %w", err)
+	}
 	// The descriptor is ours now: the launcher may close its copy.
 	if _, err := c.conn.Write([]byte{ack}); err != nil {
 		closeAll(fds)
 		return nil, fmt.Errorf("launch: acknowledging the worker: %w", err)
-	}
-	if len(fds) != 1 {
-		closeAll(fds)
-		return nil, fmt.Errorf("%w: a worker came with %d descriptors, not one", errMalformed, len(fds))
 	}
 	f := os.NewFile(uintptr(fds[0]), "worker")
 	conn, err := net.FileConn(f)
@@ -205,8 +226,9 @@ func closeAll(fds []int) {
 // The messages: u32 length, then the payload. A request is two strings
 // (u32 length + bytes): the person and the share. A reply is a status byte
 // (0 started, 1 refused) and a string: why it was refused. A "started" reply
-// carries the worker's descriptor, and the front answers it with one byte,
-// ack, outside any message: the launcher keeps its copy until then.
+// carries the worker's descriptor, and the front answers it with one byte
+// outside any message -- ack when it holds the descriptor, nack when it does
+// not: the launcher keeps its copy until then.
 
 func appendStr(b []byte, s string) []byte {
 	b = binary.BigEndian.AppendUint32(b, uint32(len(s)))
@@ -288,12 +310,19 @@ func writeMsg(c *net.UnixConn, payload []byte, f *os.File) error {
 	return err
 }
 
+// errLost says descriptors sent with a message did not arrive, though its
+// bytes did: the receiver's table was full, or they were more than it reads.
+var errLost = errors.New("launch: descriptors sent with the reply were lost (is the descriptor table full?)")
+
 // readMsg reads exactly one message and the descriptors that came with it.
 // Received descriptors are close-on-exec (Go sets it); the caller owns them.
+// A message whose descriptors were lost is still read whole, and returned
+// with errLost.
 func readMsg(c *net.UnixConn, limit int) (payload []byte, fds []int, err error) {
 	var hdr [4]byte
-	if fds, err = readFull(c, hdr[:], fds); err != nil {
-		return nil, fds, err
+	fds, lost := readFull(c, hdr[:], fds)
+	if lost != nil && !errors.Is(lost, errLost) {
+		return nil, fds, lost
 	}
 	n := binary.BigEndian.Uint32(hdr[:])
 	if uint64(n) > uint64(limit) {
@@ -304,15 +333,20 @@ func readMsg(c *net.UnixConn, limit int) (payload []byte, fds []int, err error) 
 		if errors.Is(err, io.EOF) {
 			err = io.ErrUnexpectedEOF
 		}
-		return nil, fds, err
+		if !errors.Is(err, errLost) {
+			return nil, fds, err
+		}
+		lost = err
 	}
-	return payload, fds, nil
+	return payload, fds, lost
 }
 
-// readFull fills b, collecting the descriptors that arrive meanwhile.
+// readFull fills b, collecting the descriptors that arrive meanwhile. If some
+// were lost on the way, it still fills b, and then returns errLost.
 func readFull(c *net.UnixConn, b []byte, fds []int) ([]int, error) {
 	oob := make([]byte, syscall.CmsgSpace(4*4))
 	got := 0
+	lost, refusedOnce := false, false
 	for got < len(b) {
 		n, oobn, flags, _, err := c.ReadMsgUnix(b[got:], oob)
 		if oobn > 0 {
@@ -322,8 +356,17 @@ func readFull(c *net.UnixConn, b []byte, fds []int) ([]int, error) {
 				return fds, perr
 			}
 		}
+		// Linux delivers the bytes and flags the descriptors it could not
+		// install (MSG_CTRUNC).
 		if flags&syscall.MSG_CTRUNC != 0 {
-			return fds, fmt.Errorf("%w: descriptors were cut off", errMalformed)
+			lost = true
+		}
+		// macOS refuses the whole receive (EMSGSIZE) and drops the
+		// descriptors, leaving the bytes to read again -- once: a second
+		// refusal is not that.
+		if !refusedOnce && errors.Is(err, syscall.EMSGSIZE) {
+			lost, refusedOnce = true, true
+			continue
 		}
 		got += n
 		if err != nil {
@@ -335,6 +378,9 @@ func readFull(c *net.UnixConn, b []byte, fds []int) ([]int, error) {
 		if n == 0 {
 			return fds, io.ErrUnexpectedEOF
 		}
+	}
+	if lost {
+		return fds, errLost
 	}
 	return fds, nil
 }

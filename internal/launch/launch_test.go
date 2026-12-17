@@ -215,6 +215,55 @@ func TestLauncherEndsOnABadAcknowledgement(t *testing.T) {
 	}
 }
 
+// A front that did not receive the descriptor says so, and the launcher drops
+// its copy, says why, and serves the next request.
+func TestLauncherGoesOnAfterARefusedWorker(t *testing.T) {
+	w := &world{dir: t.TempDir(), done: make(chan error, 1)}
+	_ = os.WriteFile(filepath.Join(w.dir, "hello.txt"), []byte("hello"), 0o644)
+	l := &Launcher{
+		Resolve: func(person string) (account.Account, error) {
+			return account.Account{Name: person, UID: 1001, GID: 1001}, nil
+		},
+		Share: func(name string) (Share, bool) { return Share{Name: name, Directory: w.dir}, true },
+		Spawn: inProcess(t, &w.spawned),
+		Log: func(f string, a ...any) {
+			w.mu.Lock()
+			defer w.mu.Unlock()
+			w.logs = append(w.logs, fmt.Sprintf(f, a...))
+		},
+	}
+	front, launcher := unixPair(t)
+	defer front.Close()
+	go func() { w.done <- l.Serve(launcher) }()
+	if err := writeMsg(front, appendStr(appendStr(nil, "alice"), "photos"), nil); err != nil {
+		t.Fatal(err)
+	}
+	_, fds, err := readMsg(front, maxReply)
+	closeAll(fds)
+	if err != nil || len(fds) != 1 {
+		t.Fatalf("%d descriptors, %v", len(fds), err)
+	}
+	if _, err := front.Write([]byte{nack}); err != nil {
+		t.Fatal(err)
+	}
+	fsys, err := NewClient(front).Worker("alice", "photos")
+	if err != nil {
+		t.Fatalf("the request after a refused worker: %v", err)
+	}
+	b, err := fsys.ReadFile("hello.txt")
+	_ = fsys.Close()
+	if err != nil || string(b) != "hello" {
+		t.Fatalf("%q %v", b, err)
+	}
+	_ = front.Close()
+	if err := <-w.done; err != nil {
+		t.Fatalf("the launcher ended with %v", err)
+	}
+	if !slicesContain(w.log(), "could not take") {
+		t.Fatalf("logs %q", w.log())
+	}
+}
+
 // A front that cannot send its acknowledgement does not use the worker: the
 // launcher never learnt it was received.
 func TestClientFailsWhenItCannotAcknowledge(t *testing.T) {

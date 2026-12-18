@@ -215,6 +215,55 @@ func TestLauncherEndsOnABadAcknowledgement(t *testing.T) {
 	}
 }
 
+// A front that did not receive the descriptor says so, and the launcher drops
+// its copy, says why, and serves the next request.
+func TestLauncherGoesOnAfterARefusedWorker(t *testing.T) {
+	w := &world{dir: t.TempDir(), done: make(chan error, 1)}
+	_ = os.WriteFile(filepath.Join(w.dir, "hello.txt"), []byte("hello"), 0o644)
+	l := &Launcher{
+		Resolve: func(person string) (account.Account, error) {
+			return account.Account{Name: person, UID: 1001, GID: 1001}, nil
+		},
+		Share: func(name string) (Share, bool) { return Share{Name: name, Directory: w.dir}, true },
+		Spawn: inProcess(t, &w.spawned),
+		Log: func(f string, a ...any) {
+			w.mu.Lock()
+			defer w.mu.Unlock()
+			w.logs = append(w.logs, fmt.Sprintf(f, a...))
+		},
+	}
+	front, launcher := unixPair(t)
+	defer front.Close()
+	go func() { w.done <- l.Serve(launcher) }()
+	if err := writeMsg(front, appendStr(appendStr(nil, "alice"), "photos"), nil); err != nil {
+		t.Fatal(err)
+	}
+	_, fds, err := readMsg(front, maxReply)
+	closeAll(fds)
+	if err != nil || len(fds) != 1 {
+		t.Fatalf("%d descriptors, %v", len(fds), err)
+	}
+	if _, err := front.Write([]byte{nack}); err != nil {
+		t.Fatal(err)
+	}
+	fsys, err := NewClient(front).Worker("alice", "photos")
+	if err != nil {
+		t.Fatalf("the request after a refused worker: %v", err)
+	}
+	b, err := fsys.ReadFile("hello.txt")
+	_ = fsys.Close()
+	if err != nil || string(b) != "hello" {
+		t.Fatalf("%q %v", b, err)
+	}
+	_ = front.Close()
+	if err := <-w.done; err != nil {
+		t.Fatalf("the launcher ended with %v", err)
+	}
+	if !slicesContain(w.log(), "could not take") {
+		t.Fatalf("logs %q", w.log())
+	}
+}
+
 // A front that cannot send its acknowledgement does not use the worker: the
 // launcher never learnt it was received.
 func TestClientFailsWhenItCannotAcknowledge(t *testing.T) {
@@ -313,6 +362,77 @@ func TestLauncherEndsOnBadRequests(t *testing.T) {
 				t.Fatal("the launcher took it")
 			}
 		})
+	}
+}
+
+// A reply that could not be read is reported as such, not as a reply that
+// failed to decode: half a header must not become a length, half a payload
+// must not reach the decoder.
+func TestClientReportsAReplyItCouldNotRead(t *testing.T) {
+	for name, c := range map[string]struct {
+		send []byte
+		want error
+	}{
+		"half a header":  {[]byte{0xff}, io.EOF},
+		"half a payload": {[]byte{0, 0, 0, 9, 0}, io.ErrUnexpectedEOF},
+	} {
+		t.Run(name, func(t *testing.T) {
+			front, launcher := unixPair(t)
+			defer front.Close()
+			go func() {
+				defer launcher.Close()
+				if _, _, err := readMsg(launcher, maxRequest); err == nil {
+					_, _ = launcher.Write(c.send)
+				}
+			}()
+			_, err := NewClient(front).Worker("alice", "photos")
+			if errors.Is(err, errMalformed) || !(errors.Is(err, c.want) || errors.Is(err, io.ErrUnexpectedEOF)) {
+				t.Fatalf("got %v, want %v", err, c.want)
+			}
+		})
+	}
+}
+
+// readMsg hands back no payload from a message it could not read whole: half
+// a message is not a shorter one.
+func TestReadMsgGivesNoPayloadCutShort(t *testing.T) {
+	a, b := unixPair(t)
+	defer a.Close()
+	if _, err := b.Write([]byte{0, 0, 0, 9, 0}); err != nil {
+		t.Fatal(err)
+	}
+	_ = b.Close()
+	payload, fds, err := readMsg(a, maxReply)
+	closeAll(fds)
+	if payload != nil || !errors.Is(err, io.ErrUnexpectedEOF) {
+		t.Fatalf("payload %v, err %v", payload, err)
+	}
+}
+
+// A front that cannot tell the launcher it refuses a worker says so: the
+// launcher is left waiting for an answer that never comes.
+func TestClientFailsWhenItCannotRefuse(t *testing.T) {
+	front, launcher := unixPair(t)
+	defer front.Close()
+	defer launcher.Close()
+	served := make(chan error, 1)
+	go func() {
+		_, fds, err := readMsg(launcher, maxRequest)
+		closeAll(fds)
+		if err == nil {
+			err = front.CloseWrite()
+		}
+		if err == nil {
+			err = writeMsg(launcher, reply(nil), nil) // "started", no descriptor
+		}
+		served <- err
+	}()
+	_, err := NewClient(front).Worker("alice", "photos")
+	if serr := <-served; serr != nil {
+		t.Fatal(serr)
+	}
+	if err == nil || !strings.Contains(err.Error(), "refusing the worker") {
+		t.Fatalf("%v", err)
 	}
 }
 

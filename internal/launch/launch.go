@@ -360,11 +360,11 @@ func readFull(c *net.UnixConn, b []byte, fds []int) ([]int, error) {
 		if flags&syscall.MSG_CTRUNC != 0 {
 			lost = true
 		}
-		// macOS refuses the whole receive (EMSGSIZE) and drops the
-		// descriptors, leaving the bytes to read again -- once: a second
-		// refusal is not that. This is XNU's behaviour, measured; a kernel
-		// that consumed the bytes with that error would desynchronise here.
-		if !refusedOnce && errors.Is(err, syscall.EMSGSIZE) {
+		// macOS refuses the whole receive and drops the descriptors, leaving
+		// the bytes to read again -- once: a second refusal is not that.
+		// This is XNU's behaviour, measured; a kernel that consumed the
+		// bytes with that error would desynchronise here.
+		if !refusedOnce && rightsRefused(err) {
 			lost, refusedOnce = true, true
 			continue
 		}
@@ -383,6 +383,13 @@ func readFull(c *net.UnixConn, b []byte, fds []int) ([]int, error) {
 		return fds, errLost
 	}
 	return fds, nil
+}
+
+// rightsRefused reports the errors with which XNU refuses a receive whose
+// descriptors it could not install: EMSGSIZE on Darwin 27 (measured locally),
+// EMFILE on the macOS of GitHub's macos-latest runner (measured in CI).
+func rightsRefused(err error) bool {
+	return errors.Is(err, syscall.EMSGSIZE) || errors.Is(err, syscall.EMFILE)
 }
 
 func parseRights(oob []byte) ([]int, error) {

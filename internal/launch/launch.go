@@ -385,13 +385,6 @@ func readFull(c *net.UnixConn, b []byte, fds []int) ([]int, error) {
 	return fds, nil
 }
 
-// rightsRefused reports the errors with which XNU refuses a receive whose
-// descriptors it could not install: EMSGSIZE on Darwin 27 (measured locally),
-// EMFILE on the macOS of GitHub's macos-latest runner (measured in CI).
-func rightsRefused(err error) bool {
-	return errors.Is(err, syscall.EMSGSIZE) || errors.Is(err, syscall.EMFILE)
-}
-
 func parseRights(oob []byte) ([]int, error) {
 	msgs, err := syscall.ParseSocketControlMessage(oob)
 	if err != nil {

@@ -393,6 +393,22 @@ func TestClientReportsAReplyItCouldNotRead(t *testing.T) {
 	}
 }
 
+// readMsg hands back no payload from a message it could not read whole: half
+// a message is not a shorter one.
+func TestReadMsgGivesNoPayloadCutShort(t *testing.T) {
+	a, b := unixPair(t)
+	defer a.Close()
+	if _, err := b.Write([]byte{0, 0, 0, 9, 0}); err != nil {
+		t.Fatal(err)
+	}
+	_ = b.Close()
+	payload, fds, err := readMsg(a, maxReply)
+	closeAll(fds)
+	if payload != nil || !errors.Is(err, io.ErrUnexpectedEOF) {
+		t.Fatalf("payload %v, err %v", payload, err)
+	}
+}
+
 // A front that cannot tell the launcher it refuses a worker says so: the
 // launcher is left waiting for an answer that never comes.
 func TestClientFailsWhenItCannotRefuse(t *testing.T) {

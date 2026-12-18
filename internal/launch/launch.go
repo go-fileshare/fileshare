@@ -331,11 +331,12 @@ func readMsg(c *net.UnixConn, limit int) (payload []byte, fds []int, err error) 
 	}
 	payload = make([]byte, n)
 	fds, err = readFull(c, payload, fds)
-	if errors.Is(err, io.EOF) {
-		err = io.ErrUnexpectedEOF
+	if err != nil && !errors.Is(err, errLost) {
+		if errors.Is(err, io.EOF) {
+			err = io.ErrUnexpectedEOF
+		}
+		return nil, fds, err
 	}
-	// A failure to read wins over a loss of descriptors; a caller reads the
-	// payload only with no error or with errLost.
 	return payload, fds, cmp.Or(err, lost)
 }
 

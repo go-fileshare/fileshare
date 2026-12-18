@@ -362,7 +362,8 @@ func readFull(c *net.UnixConn, b []byte, fds []int) ([]int, error) {
 		}
 		// macOS refuses the whole receive (EMSGSIZE) and drops the
 		// descriptors, leaving the bytes to read again -- once: a second
-		// refusal is not that.
+		// refusal is not that. This is XNU's behaviour, measured; a kernel
+		// that consumed the bytes with that error would desynchronise here.
 		if !refusedOnce && errors.Is(err, syscall.EMSGSIZE) {
 			lost, refusedOnce = true, true
 			continue
